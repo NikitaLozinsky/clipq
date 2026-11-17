@@ -416,6 +416,11 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
         &entry(ui, |c| c.join_separator.clone(), |c, v| c.join_separator = v, Apply::Nothing),
     ));
     body.append(&row(
+        "Языки распознавания текста",
+        Some("Для Alt+V на картинке, коды Tesseract через «+»: rus+eng, deu, ukr…"),
+        &entry(ui, |c| c.ocr_langs.clone(), |c, v| c.ocr_langs = v, Apply::Nothing),
+    ));
+    body.append(&row(
         "Терминалы",
         Some("Классы окон через запятую: вставка через Ctrl+Shift+V"),
         &entry(ui, |c| c.terminal_classes.join(", "), |c, v| c.terminal_classes = list_from(&v), Apply::Nothing),
