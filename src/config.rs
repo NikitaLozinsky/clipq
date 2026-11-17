@@ -71,8 +71,10 @@ pub struct Config {
     pub max_image_mb: f64,
     /// После выбора записи сразу нажать Ctrl+V в окне, где был фокус.
     pub auto_paste: bool,
-    /// Прятать окно, когда оно теряет фокус.
+    /// Прятать окно, когда оно теряет фокус (в bspwm — как только курсор уходит).
     pub hide_on_focus_out: bool,
+    /// Прятать окно при клике мимо него.
+    pub hide_on_click_outside: bool,
     /// Закреплённые записи — всегда сверху.
     pub pinned_on_top: bool,
     /// Вставленная запись поднимается наверх списка.
@@ -115,6 +117,7 @@ impl Default for Config {
             auto_paste: true,
             // окно не прячется, когда курсор уходит (bspwm: фокус следует за мышью)
             hide_on_focus_out: false,
+            hide_on_click_outside: true,
             pinned_on_top: true,
             move_used_to_top: true,
             join_separator: "\\n".into(),

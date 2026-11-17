@@ -18,7 +18,7 @@ serde_json = "1"
 # ~/.config, ~/.local/share
 dirs = "7"
 # активное окно, позиция курсора, нажатие Ctrl+V (XTest)
-x11rb = { version = "0.13", features = ["xtest"] }
+x11rb = { version = "0.13", features = ["xtest", "xinput"] }
 # очередь команд из сокета в главный поток GTK
 async-channel = "2"
 # markdown → HTML / простой текст

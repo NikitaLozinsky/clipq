@@ -381,6 +381,11 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
         &switch(ui, |c| c.auto_paste, |c, v| c.auto_paste = v, Apply::Nothing),
     ));
     body.append(&row(
+        "Прятать при клике мимо окна",
+        None,
+        &switch(ui, |c| c.hide_on_click_outside, |c, v| c.hide_on_click_outside = v, Apply::Nothing),
+    ));
+    body.append(&row(
         "Прятать при потере фокуса",
         Some("В bspwm фокус уходит вслед за мышью: если включить, окно пропадёт, как только курсор уйдёт с него"),
         &switch(ui, |c| c.hide_on_focus_out, |c, v| c.hide_on_focus_out = v, Apply::Nothing),

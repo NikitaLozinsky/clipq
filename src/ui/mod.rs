@@ -512,6 +512,15 @@ impl Ui {
         );
         ui.install_actions();
         ui.watch_clipboard();
+        // клики мимо окна (XInput2) — прятать окно
+        let (tx, rx) = async_channel::unbounded();
+        x11::watch_clicks(tx);
+        let ui2 = ui.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(click) = rx.recv().await {
+                ui2.on_click_anywhere(&click);
+            }
+        });
         ui.refresh();
         Ok(ui)
     }
@@ -624,6 +633,20 @@ impl Ui {
         self.win.set_visible(false);
         self.stack.set_visible_child_name("list");
         self.was_active.set(false);
+    }
+
+    /// Клик где угодно в сеансе: мимо окна (и его меню) — спрятать.
+    fn on_click_anywhere(&self, click: &x11::Click) {
+        if std::env::var_os("COPYBOARD_DEBUG").is_some() {
+            eprintln!("click: {click:?}");
+        }
+        if !self.win.is_visible() || self.dialog_open.get() || !self.cfg.borrow().hide_on_click_outside {
+            return;
+        }
+        if click.class == "copyboard" || click.pid == Some(std::process::id()) {
+            return;
+        }
+        self.hide();
     }
 
     /// Положение окна: одноразовое правило bspwm перед показом.
