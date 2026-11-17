@@ -7,6 +7,7 @@ mod clip;
 mod config;
 mod fmt;
 mod ipc;
+mod ocr;
 mod store;
 mod ui;
 mod x11;
@@ -55,6 +56,11 @@ enum Cmd {
         /// paths, names, image-file, image-path
         #[arg(short, long, default_value = "original")]
         format: String,
+    },
+    /// Распознать текст на картинке-записи и положить его в буфер (как Alt+V)
+    Ocr {
+        /// Номер записи из `copyboard list`
+        id: i64,
     },
     /// Спрятать окно
     Hide,
@@ -112,6 +118,13 @@ fn main() -> glib::ExitCode {
         }
         Cmd::Quit => {
             let _ = ipc::send("quit");
+            glib::ExitCode::SUCCESS
+        }
+        Cmd::Ocr { id } => {
+            if ipc::send(&format!("ocr {id}")).is_err() {
+                eprintln!("copyboard: демон не запущен");
+                return glib::ExitCode::FAILURE;
+            }
             glib::ExitCode::SUCCESS
         }
         Cmd::Hide => {

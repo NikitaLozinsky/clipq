@@ -149,7 +149,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+E", "изменить запись"),
     ("Ctrl+P", "закрепить / открепить"),
     ("Ctrl+H", "найти и заменить"),
-    ("Ctrl+Tab", "следующий фильтр"),
+    ("← →, Ctrl+Tab", "вкладки: все / текст / картинки / файлы / ★"),
+    ("Alt+V", "вставить текст с картинки (распознать)"),
     ("Ctrl+,", "настройки"),
     ("Esc", "снять выделение → очистить поиск → закрыть"),
 ];
@@ -548,6 +549,14 @@ impl Ui {
             "clear" => self.clear(false),
             "clear-all" => self.clear(true),
             "quit" => self.app.quit(),
+            "ocr" => {
+                if let Ok(id) = client_exe.trim().parse() {
+                    if self.dirty.get() {
+                        self.refresh();
+                    }
+                    self.ocr_item(id, false);
+                }
+            }
             "copy" => {
                 // copy <id> <формат>: в буфер без вставки (для скриптов)
                 let mut a = client_exe.split_whitespace();
@@ -815,7 +824,7 @@ impl Ui {
         let key = gtk4::EventControllerKey::new();
         key.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let ui = self.clone();
-        key.connect_key_pressed(move |_, k, _, m| ui.on_key(k, m));
+        key.connect_key_pressed(move |_, k, code, m| ui.on_key(k, code, m));
         self.win.add_controller(key);
     }
 
@@ -882,6 +891,15 @@ impl Ui {
         );
         let ui = self.clone();
         add(
+            "ocr",
+            Box::new(move |t| {
+                if let Ok(id) = t.parse() {
+                    ui.ocr_item(id, true);
+                }
+            }),
+        );
+        let ui = self.clone();
+        add(
             "edit-op",
             Box::new(move |t| {
                 if let Some(op) = EditOp::from_id(&t) {
@@ -905,14 +923,19 @@ impl Ui {
         simple("quit", Box::new(move || ui.app.quit()));
     }
 
-    fn on_key(self: &Rc<Self>, k: gdk::Key, m: gdk::ModifierType) -> glib::Propagation {
+    fn on_key(self: &Rc<Self>, k: gdk::Key, code: u32, m: gdk::ModifierType) -> glib::Propagation {
         use gdk::Key;
+        // буква в латинской раскладке: сочетания работают и при русской (Ctrl+Е = Ctrl+E)
+        let latin = WidgetExt::display(&self.win)
+            .translate_key(code, gdk::ModifierType::empty(), 0)
+            .map(|t| t.0.to_lower())
+            .unwrap_or(k.to_lower());
         let ctrl = m.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = m.contains(gdk::ModifierType::SHIFT_MASK);
         let alt = m.contains(gdk::ModifierType::ALT_MASK);
         let page = self.stack.visible_child_name().unwrap_or_default();
         let stop = glib::Propagation::Stop;
-        let lower = k.to_lower();
+        let lower = latin;
 
         if page != "list" {
             if k == Key::Escape {
@@ -971,6 +994,11 @@ impl Ui {
                 }
                 return self.move_selection(d);
             }
+            // ← → — вкладки (пока в поиске пусто; иначе стрелки двигают курсор в тексте)
+            Key::Left | Key::Right if search_empty && !ctrl && !alt => {
+                self.cycle_filter(if k == Key::Left { -1 } else { 1 });
+                return stop;
+            }
             Key::Delete | Key::KP_Delete
                 if search_empty || ctrl || !self.checked.borrow().is_empty() =>
             {
@@ -996,6 +1024,10 @@ impl Ui {
                 return stop;
             }
             _ => {}
+        }
+        if alt && lower == Key::v {
+            self.ocr_selected();
+            return stop;
         }
         if alt && let Some(d) = k.to_unicode().and_then(|c| c.to_digit(10)) {
             if d >= 1 {
@@ -1288,6 +1320,11 @@ impl Ui {
                 Some("win.paste-as"),
                 Some(&format!("{}|{}", it.id, f.id()).to_variant()),
             );
+            paste.append_item(&mi);
+        }
+        if it.kind == Kind::Image {
+            let mi = gio::MenuItem::new(Some("Текст с картинки (Alt+V)"), None);
+            mi.set_action_and_target_value(Some("win.ocr"), Some(&it.id.to_string().to_variant()));
             paste.append_item(&mi);
         }
         menu.append_section(Some("Вставить"), &paste);
@@ -1764,6 +1801,53 @@ impl Ui {
             self.select_first();
             self.toast(&format!("Объединено записей: {}", texts.len()), None);
         }
+    }
+
+    // ---------------- текст с картинок ----------------
+
+    /// Alt+V: выделенная картинка, а если выделен не картинка — первая видимая картинка.
+    fn ocr_selected(self: &Rc<Self>) {
+        let is_image = |id: i64| self.item(id).map(|i| i.kind == Kind::Image).unwrap_or(false);
+        let id = self
+            .selected_id()
+            .filter(|&id| is_image(id))
+            .or_else(|| self.visible_ids().into_iter().find(|&id| is_image(id)));
+        match id {
+            Some(id) => self.ocr_item(id, true),
+            None => self.toast("В списке нет картинок", None),
+        }
+    }
+
+    /// Распознать текст (в фоне), добавить его в историю и вставить/скопировать.
+    fn ocr_item(self: &Rc<Self>, id: i64, paste: bool) {
+        let Some(it) = self.item(id) else { return };
+        if it.kind != Kind::Image {
+            self.toast("Это не картинка", None);
+            return;
+        }
+        let Ok(Some(png)) = self.store.image(id) else { return };
+        let langs = self.cfg.borrow().ocr_langs.clone();
+        self.toast("Распознаю текст…", None);
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let res = gio::spawn_blocking(move || crate::ocr::recognize(&png, &langs)).await;
+            match res {
+                Ok(Ok(text)) if !text.is_empty() => {
+                    match ui.store.add(NewItem::Text { text, html: None }, "текст с картинки") {
+                        Ok(new_id) => {
+                            ui.refresh();
+                            // окно успели закрыть — только в буфер, без нажатия Ctrl+V
+                            let paste = paste && ui.win.is_visible();
+                            ui.paste_item(new_id, PasteFmt::Original, paste);
+                        }
+                        Err(e) => ui.toast(&format!("Ошибка: {e}"), None),
+                    }
+                }
+                Ok(Ok(_)) => ui.toast("Текст на картинке не найден", None),
+                Ok(Err(e)) => ui.toast(&e.to_string(), None),
+                Err(_) => ui.toast("Распознавание прервалось", None),
+            }
+        });
     }
 
     // ---------------- удаление и отмена ----------------

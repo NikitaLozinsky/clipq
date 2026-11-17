@@ -81,6 +81,8 @@ pub struct Config {
     pub move_used_to_top: bool,
     /// Разделитель при объединении нескольких записей (\n — перевод строки).
     pub join_separator: String,
+    /// Языки распознавания текста на картинках (Tesseract), через «+».
+    pub ocr_langs: String,
     /// Классы окон-терминалов: в них вставка через Ctrl+Shift+V.
     pub terminal_classes: Vec<String>,
     /// Из этих программ буфер не запоминается (менеджеры паролей и т.п.).
@@ -121,6 +123,7 @@ impl Default for Config {
             pinned_on_top: true,
             move_used_to_top: true,
             join_separator: "\\n".into(),
+            ocr_langs: "rus+eng".into(),
             terminal_classes: [
                 "Alacritty", "ghostty", "com.mitchellh.ghostty", "kitty", "XTerm", "URxvt",
                 "st-256color", "org.wezfurlong.wezterm", "foot", "Gnome-terminal", "konsole",
