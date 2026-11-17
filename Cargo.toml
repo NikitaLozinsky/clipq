@@ -1,0 +1,37 @@
+[package]
+name = "copyboard"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.92"
+description = "История буфера обмена для bspwm/X11 в духе Win+V"
+
+[dependencies]
+# окно, буфер обмена (gdk::Clipboard), стили через CSS; v4_14 — FileDialog, FontDialogButton и т.п.
+gtk4 = { version = "0.11", features = ["v4_14"] }
+# история на диске; bundled — свой SQLite, не зависит от системной версии
+rusqlite = { version = "0.43", features = ["bundled"] }
+# команды: copyboard [toggle|show|daemon|settings|clear|list|quit]
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# ~/.config, ~/.local/share
+dirs = "7"
+# активное окно, позиция курсора, нажатие Ctrl+V (XTest)
+x11rb = { version = "0.13", features = ["xtest"] }
+# очередь команд из сокета в главный поток GTK
+async-channel = "2"
+# markdown → HTML / простой текст
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# массовая замена (в т.ч. регулярками)
+regex = "1"
+# миниатюры картинок (не зависит от gdk-pixbuf/glycin)
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Зависимости собираем с оптимизацией и в debug: миниатюры и SQLite иначе медленные.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

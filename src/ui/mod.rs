@@ -1,0 +1,2034 @@
+//! Окно истории: поиск, фильтры, карточки записей, выбор нескольких, правка, вставка.
+
+mod settings;
+mod style;
+
+use crate::clip::{self, Captured};
+use crate::config::{Config, Position};
+use crate::fmt::{self, EditOp, PasteFmt};
+use crate::store::{self, Item, Kind, NewItem, Store};
+use crate::x11::{self, X};
+use anyhow::Result;
+use gtk4::prelude::*;
+use gtk4::{gdk, gio, glib, pango};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    All,
+    Text,
+    Images,
+    Files,
+    Pinned,
+}
+
+const FILTERS: [(Filter, &str, &str); 5] = [
+    (Filter::All, "Все", "Все записи"),
+    (Filter::Text, "Текст", "Только текст"),
+    (Filter::Images, "Картинки", "Только картинки"),
+    (Filter::Files, "Файлы", "Только файлы"),
+    (Filter::Pinned, "★", "Закреплённые"),
+];
+
+/// Что можно отменить из всплывающей подсказки.
+enum Undo {
+    Delete(i64),
+    Edit(Vec<(i64, String, Option<String>)>),
+}
+
+pub struct Ui {
+    app: gtk4::Application,
+    win: gtk4::ApplicationWindow,
+    cfg: RefCell<Config>,
+    store: Store,
+    x: Option<X>,
+    items: RefCell<Vec<Item>>,
+    textures: RefCell<HashMap<i64, gdk::Texture>>,
+    dirty: Cell<bool>,
+
+    stack: gtk4::Stack,
+    list: gtk4::ListBox,
+    scroll: gtk4::ScrolledWindow,
+    search: gtk4::SearchEntry,
+    filter: Cell<Filter>,
+    filter_btns: Vec<gtk4::ToggleButton>,
+    count_label: gtk4::Label,
+    help_btn: gtk4::MenuButton,
+
+    /// Выделенные записи (Ctrl/Shift+клик, Shift+стрелки).
+    checked: RefCell<BTreeSet<i64>>,
+    /// Откуда считать промежуток для Shift.
+    anchor: Cell<Option<i64>>,
+    /// Значки типа в карточках (по индексу строки) и их обычная иконка.
+    chips: RefCell<Vec<(gtk4::Image, &'static str)>>,
+    sel_bar: gtk4::Revealer,
+    sel_label: gtk4::Label,
+
+    css: gtk4::CssProvider,
+    wall: gtk4::Picture,
+
+    toast: gtk4::Revealer,
+    toast_label: gtk4::Label,
+    toast_undo: gtk4::Button,
+    toast_timer: RefCell<Option<glib::SourceId>>,
+    undo: RefCell<Option<Undo>>,
+
+    editing: Cell<Option<i64>>,
+    editor: gtk4::TextView,
+    edit_title: gtk4::Label,
+
+    fr_find: gtk4::Entry,
+    fr_with: gtk4::Entry,
+    fr_regex: gtk4::CheckButton,
+    fr_case: gtk4::CheckButton,
+    fr_status: gtk4::Label,
+
+    prev_window: Cell<Option<u32>>,
+    prev_class: RefCell<String>,
+    was_active: Cell<bool>,
+    dialog_open: Cell<bool>,
+    capture_gen: Cell<u64>,
+    save_pending: Cell<bool>,
+}
+
+fn icon_button(icon: &str, tip: &str) -> gtk4::Button {
+    let b = gtk4::Button::from_icon_name(icon);
+    b.set_tooltip_text(Some(tip));
+    b
+}
+
+fn label(text: &str, classes: &[&str]) -> gtk4::Label {
+    let l = gtk4::Label::new(Some(text));
+    l.set_xalign(0.0);
+    for c in classes {
+        l.add_css_class(c);
+    }
+    l
+}
+
+/// «только что», «5 мин назад», «вчера, 14:02».
+fn ago(ms: i64) -> String {
+    let secs = (store::now() - ms) / 1000;
+    if secs < 45 {
+        return "только что".into();
+    }
+    if secs < 3600 {
+        return format!("{} мин назад", (secs + 30) / 60);
+    }
+    let Ok(t) = glib::DateTime::from_unix_local(ms / 1000) else { return String::new() };
+    let Ok(now) = glib::DateTime::now_local() else { return String::new() };
+    let fmt_s = |f: &str| t.format(f).map(|s| s.to_string()).unwrap_or_default();
+    if t.ymd() == now.ymd() {
+        fmt_s("сегодня, %H:%M")
+    } else if now.add_days(-1).map(|y| y.ymd() == t.ymd()).unwrap_or(false) {
+        fmt_s("вчера, %H:%M")
+    } else if t.year() == now.year() {
+        fmt_s("%d.%m, %H:%M")
+    } else {
+        fmt_s("%d.%m.%Y")
+    }
+}
+
+/// Клавиши и приёмы для всплывающей шпаргалки «?».
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Enter, клик", "вставить"),
+    ("Shift+Enter", "вставить без оформления"),
+    ("Ctrl+Enter, ПКМ", "вставить как… (форматы)"),
+    ("Alt+1…9", "вставить N-ю запись"),
+    ("Ctrl+клик", "выделить записи по одной"),
+    ("Shift+клик", "выделить промежуток"),
+    ("Shift+↑ ↓", "расширить выделение"),
+    ("Ctrl+A, Ctrl+Space", "выделить все / текущую"),
+    ("Enter при выделении", "вставить выделенное вместе"),
+    ("Ctrl+C", "скопировать, не вставляя"),
+    ("Del", "удалить (выделенные)"),
+    ("Ctrl+Z", "отменить удаление или правку"),
+    ("Ctrl+E", "изменить запись"),
+    ("Ctrl+P", "закрепить / открепить"),
+    ("Ctrl+H", "найти и заменить"),
+    ("Ctrl+Tab", "следующий фильтр"),
+    ("Ctrl+,", "настройки"),
+    ("Esc", "снять выделение → очистить поиск → закрыть"),
+];
+
+fn help_popover() -> gtk4::Popover {
+    let grid = gtk4::Grid::new();
+    grid.set_row_spacing(6);
+    grid.set_column_spacing(16);
+    grid.add_css_class("help");
+    let title = label("Клавиши и приёмы", &["help-title"]);
+    grid.attach(&title, 0, 0, 2, 1);
+    for (i, (k, d)) in SHORTCUTS.iter().enumerate() {
+        grid.attach(&label(k, &["kbd"]), 0, i as i32 + 1, 1, 1);
+        grid.attach(&label(d, &["help-desc"]), 1, i as i32 + 1, 1, 1);
+    }
+    let pop = gtk4::Popover::new();
+    pop.add_css_class("copyboard-pop");
+    pop.set_has_arrow(false);
+    pop.set_child(Some(&grid));
+    pop
+}
+
+fn parse_target(p: Option<&glib::Variant>) -> String {
+    p.and_then(|v| v.get::<String>()).unwrap_or_default()
+}
+
+impl Ui {
+    pub fn new(app: &gtk4::Application) -> Result<Rc<Ui>> {
+        let cfg = Config::load();
+        let store = Store::open()?;
+
+        let win = gtk4::ApplicationWindow::builder()
+            .application(app)
+            .title("Copyboard")
+            .decorated(false)
+            .default_width(cfg.width)
+            .default_height(cfg.height)
+            .hide_on_close(true)
+            .build();
+        win.add_css_class("copyboard");
+
+        // --- шапка: название и кнопки ---
+        let brand = gtk4::Box::new(gtk4::Orientation::Horizontal, 9);
+        brand.set_hexpand(true);
+        let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        dot.add_css_class("brand-dot");
+        dot.set_valign(gtk4::Align::Center);
+        brand.append(&dot);
+        brand.append(&label("Copyboard", &["brand"]));
+        let help_btn = gtk4::MenuButton::builder()
+            .label("?")
+            .popover(&help_popover())
+            .build();
+        help_btn.add_css_class("tool");
+        let clear_btn = icon_button("edit-clear-all-symbolic", "Очистить историю (закреплённые останутся)");
+        clear_btn.add_css_class("tool");
+        clear_btn.add_css_class("danger");
+        let more_menu = gio::Menu::new();
+        more_menu.append(Some("Очистить вместе с закреплёнными"), Some("win.clear-all"));
+        more_menu.append(Some("Найти и заменить…"), Some("win.replace"));
+        more_menu.append(Some("Выйти из Copyboard"), Some("win.quit"));
+        let more_btn = gtk4::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("Ещё")
+            .menu_model(&more_menu)
+            .build();
+        more_btn.add_css_class("tool");
+        let settings_btn = icon_button("emblem-system-symbolic", "Настройки (Ctrl+,)");
+        settings_btn.add_css_class("tool");
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        top.add_css_class("topbar");
+        top.append(&brand);
+        top.append(&help_btn);
+        top.append(&clear_btn);
+        top.append(&settings_btn);
+        top.append(&more_btn);
+
+        let search = gtk4::SearchEntry::builder()
+            .placeholder_text("Поиск в истории")
+            .hexpand(true)
+            .search_delay(40)
+            .build();
+        search.add_css_class("search");
+
+        let filters = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        filters.add_css_class("filters");
+        filters.add_css_class("chips");
+        let mut filter_btns: Vec<gtk4::ToggleButton> = Vec::new();
+        for (_, name, tip) in FILTERS {
+            let b = gtk4::ToggleButton::with_label(name);
+            b.set_tooltip_text(Some(tip));
+            if let Some(first) = filter_btns.first() {
+                b.set_group(Some(first));
+            }
+            filters.append(&b);
+            filter_btns.push(b);
+        }
+        filter_btns[0].set_active(true);
+        let count_label = label("", &["meta"]);
+        count_label.set_hexpand(true);
+        count_label.set_xalign(1.0);
+        filters.append(&count_label);
+
+        let list = gtk4::ListBox::new();
+        list.set_selection_mode(gtk4::SelectionMode::Single);
+        list.set_activate_on_single_click(true);
+        let placeholder = label("Здесь будет всё, что вы копируете", &["placeholder"]);
+        placeholder.set_xalign(0.5);
+        placeholder.set_wrap(true);
+        list.set_placeholder(Some(&placeholder));
+        let scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vexpand(true)
+            .child(&list)
+            .build();
+
+        // --- панель выделенных (появляется сама, когда что-то выделено) ---
+        let sel_label = label("", &["sel-count"]);
+        sel_label.set_hexpand(true);
+        let sel_all = icon_button("edit-select-all-symbolic", "Выделить все видимые (Ctrl+A)");
+        let sel_pin = icon_button("cb-pin-symbolic", "Закрепить / открепить выделенные (Ctrl+P)");
+        let sel_del = icon_button("user-trash-symbolic", "Удалить выделенные (Del)");
+        sel_del.add_css_class("danger");
+        let sel_none = icon_button("window-close-symbolic", "Снять выделение (Esc)");
+        let sel_paste = gtk4::Button::with_label("Вставить вместе");
+        sel_paste.add_css_class("suggested");
+        sel_paste.set_hexpand(true);
+        sel_paste.set_tooltip_text(Some("Одним куском, по порядку копирования (Enter)"));
+        let sel_merge = gtk4::Button::with_label("Объединить");
+        sel_merge.set_tooltip_text(Some("Сделать из выделенного одну новую запись"));
+        let edit_menu = gio::Menu::new();
+        let ops = gio::Menu::new();
+        for op in EditOp::ALL {
+            let mi = gio::MenuItem::new(Some(op.label()), None);
+            mi.set_action_and_target_value(Some("win.edit-op"), Some(&op.id().to_variant()));
+            ops.append_item(&mi);
+        }
+        edit_menu.append_section(None, &ops);
+        let fr = gio::Menu::new();
+        fr.append(Some("Найти и заменить…"), Some("win.replace"));
+        edit_menu.append_section(None, &fr);
+        let sel_edit = gtk4::MenuButton::builder()
+            .label("Правка")
+            .tooltip_text("Изменить выделенные записи")
+            .menu_model(&edit_menu)
+            .build();
+        let sel_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        for w in [
+            sel_label.upcast_ref::<gtk4::Widget>(),
+            sel_all.upcast_ref(),
+            sel_pin.upcast_ref(),
+            sel_del.upcast_ref(),
+            sel_none.upcast_ref(),
+        ] {
+            sel_top.append(w);
+        }
+        let sel_bottom = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        for w in [sel_paste.upcast_ref::<gtk4::Widget>(), sel_merge.upcast_ref(), sel_edit.upcast_ref()] {
+            sel_bottom.append(w);
+        }
+        let sel_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        sel_box.add_css_class("selbar");
+        sel_box.append(&sel_top);
+        sel_box.append(&sel_bottom);
+        let sel_bar = gtk4::Revealer::builder()
+            .transition_type(gtk4::RevealerTransitionType::SlideUp)
+            .transition_duration(160)
+            .child(&sel_box)
+            .build();
+
+        let list_page = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        list_page.append(&top);
+        list_page.append(&search);
+        list_page.append(&filters);
+        list_page.append(&scroll);
+        list_page.append(&sel_bar);
+
+        // --- страница правки ---
+        let edit_back = icon_button("go-previous-symbolic", "Назад (Esc)");
+        let edit_title = label("Правка записи", &["title"]);
+        edit_title.set_hexpand(true);
+        let edit_new = gtk4::Button::with_label("Как новую");
+        edit_new.set_tooltip_text(Some("Сохранить копией, исходная запись не меняется"));
+        let edit_paste = gtk4::Button::with_label("Вставить");
+        edit_paste.set_tooltip_text(Some("Сохранить и вставить"));
+        let edit_save = gtk4::Button::with_label("Сохранить");
+        edit_save.add_css_class("suggested");
+        edit_save.set_tooltip_text(Some("Сохранить (Ctrl+S)"));
+        edit_paste.set_tooltip_text(Some("Сохранить и вставить (Ctrl+Enter)"));
+        edit_title.set_ellipsize(pango::EllipsizeMode::End);
+        let edit_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        edit_head.append(&edit_back);
+        edit_head.append(&edit_title);
+        let edit_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        edit_btns.set_halign(gtk4::Align::End);
+        edit_btns.append(&edit_new);
+        edit_btns.append(&edit_paste);
+        edit_btns.append(&edit_save);
+        let editor = gtk4::TextView::builder()
+            .wrap_mode(gtk4::WrapMode::WordChar)
+            .top_margin(10)
+            .bottom_margin(10)
+            .left_margin(10)
+            .right_margin(10)
+            .build();
+        editor.add_css_class("editor");
+        let edit_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vexpand(true)
+            .child(&editor)
+            .build();
+        let edit_page = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        edit_page.append(&edit_head);
+        edit_page.append(&edit_scroll);
+        edit_page.append(&edit_btns);
+
+        // --- найти и заменить ---
+        let fr_back = icon_button("go-previous-symbolic", "Назад (Esc)");
+        let fr_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        fr_head.append(&fr_back);
+        fr_head.append(&label("Найти и заменить", &["title"]));
+        let fr_find = gtk4::Entry::builder().placeholder_text("Что найти").build();
+        let fr_with = gtk4::Entry::builder().placeholder_text("Чем заменить").build();
+        let fr_regex = gtk4::CheckButton::with_label("Регулярное выражение");
+        fr_regex.set_tooltip_text(Some("В замене $1, $2 — найденные группы"));
+        let fr_case = gtk4::CheckButton::with_label("Учитывать регистр");
+        let fr_apply = gtk4::Button::with_label("Заменить");
+        fr_apply.add_css_class("suggested");
+        fr_apply.set_halign(gtk4::Align::Start);
+        let fr_status = label("", &["meta"]);
+        fr_status.set_wrap(true);
+        let fr_page = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        for w in [
+            fr_head.upcast_ref::<gtk4::Widget>(),
+            fr_find.upcast_ref(),
+            fr_with.upcast_ref(),
+            fr_regex.upcast_ref(),
+            fr_case.upcast_ref(),
+            fr_apply.upcast_ref(),
+            fr_status.upcast_ref(),
+        ] {
+            fr_page.append(w);
+        }
+
+        let stack = gtk4::Stack::new();
+        stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+        stack.set_transition_duration(120);
+        stack.add_named(&list_page, Some("list"));
+        stack.add_named(&edit_page, Some("edit"));
+        stack.add_named(&fr_page, Some("replace"));
+        stack.set_margin_top(14);
+        stack.set_margin_bottom(10);
+        stack.set_margin_start(14);
+        stack.set_margin_end(14);
+
+        // --- слои: фон, обои, затемнение, содержимое, подсказка ---
+        let bg = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        bg.add_css_class("bg");
+        bg.set_hexpand(true);
+        bg.set_vexpand(true);
+        let wall = gtk4::Picture::new();
+        wall.add_css_class("wall");
+        wall.set_content_fit(gtk4::ContentFit::Cover);
+        wall.set_can_shrink(true);
+        wall.set_can_target(false);
+        let dim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        dim.add_css_class("dim");
+        dim.set_can_target(false);
+
+        let toast_label = label("", &[]);
+        let toast_undo = gtk4::Button::with_label("Отменить");
+        toast_undo.add_css_class("suggested");
+        let toast_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        toast_box.add_css_class("toast");
+        toast_box.append(&toast_label);
+        toast_box.append(&toast_undo);
+        let toast = gtk4::Revealer::builder()
+            .transition_type(gtk4::RevealerTransitionType::SlideUp)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::End)
+            .child(&toast_box)
+            .build();
+
+        let overlay = gtk4::Overlay::new();
+        overlay.add_css_class("frame");
+        overlay.set_overflow(gtk4::Overflow::Hidden);
+        overlay.set_child(Some(&bg));
+        overlay.add_overlay(&wall);
+        overlay.add_overlay(&dim);
+        overlay.add_overlay(&stack);
+        overlay.add_overlay(&toast);
+        win.set_child(Some(&overlay));
+
+        let css = gtk4::CssProvider::new();
+        if let Some(display) = gdk::Display::default() {
+            install_icons(&display);
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk4::STYLE_PROVIDER_PRIORITY_USER,
+            );
+        }
+
+        let ui = Rc::new(Ui {
+            app: app.clone(),
+            win,
+            cfg: RefCell::new(cfg),
+            store,
+            x: X::connect().ok(),
+            items: RefCell::new(Vec::new()),
+            textures: RefCell::new(HashMap::new()),
+            dirty: Cell::new(true),
+            stack,
+            list,
+            scroll,
+            search,
+            filter: Cell::new(Filter::All),
+            filter_btns,
+            count_label,
+            help_btn,
+            checked: RefCell::new(BTreeSet::new()),
+            anchor: Cell::new(None),
+            chips: RefCell::new(Vec::new()),
+            sel_bar,
+            sel_label,
+            css,
+            wall,
+            toast,
+            toast_label,
+            toast_undo,
+            toast_timer: RefCell::new(None),
+            undo: RefCell::new(None),
+            editing: Cell::new(None),
+            editor,
+            edit_title,
+            fr_find,
+            fr_with,
+            fr_regex,
+            fr_case,
+            fr_status,
+            prev_window: Cell::new(None),
+            prev_class: RefCell::new(String::new()),
+            was_active: Cell::new(false),
+            dialog_open: Cell::new(false),
+            capture_gen: Cell::new(0),
+            save_pending: Cell::new(false),
+        });
+
+        let settings_page = settings::build(&ui);
+        ui.stack.add_named(&settings_page, Some("settings"));
+
+        ui.apply_style();
+        ui.apply_wallpaper();
+        ui.connect_signals(
+            &clear_btn,
+            &settings_btn,
+            [&sel_all, &sel_paste, &sel_merge, &sel_pin, &sel_del, &sel_none],
+            [&edit_back, &edit_new, &edit_paste, &edit_save],
+            [&fr_back, &fr_apply],
+        );
+        ui.install_actions();
+        ui.watch_clipboard();
+        ui.refresh();
+        Ok(ui)
+    }
+
+    // ---------------- команды ----------------
+
+    pub fn command(self: &Rc<Self>, line: &str) {
+        let mut parts = line.splitn(2, ' ');
+        let cmd = parts.next().unwrap_or("");
+        let client_exe = parts.next().unwrap_or("").trim();
+        if matches!(cmd, "toggle" | "show" | "settings") && self.maybe_reexec(client_exe, cmd) {
+            return;
+        }
+        match cmd {
+            "toggle" => {
+                if self.win.is_visible() {
+                    self.hide();
+                } else {
+                    self.show("list");
+                }
+            }
+            "show" => self.show("list"),
+            "settings" => self.show("settings"),
+            "hide" => self.hide(),
+            "clear" => self.clear(false),
+            "clear-all" => self.clear(true),
+            "quit" => self.app.quit(),
+            "copy" => {
+                // copy <id> <формат>: в буфер без вставки (для скриптов)
+                let mut a = client_exe.split_whitespace();
+                if let (Some(Ok(id)), Some(Some(f))) =
+                    (a.next().map(str::parse), a.next().map(PasteFmt::from_id))
+                {
+                    if self.dirty.get() {
+                        self.refresh();
+                    }
+                    self.paste_item(id, f, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Бинарник пересобрали (или зовут другой) — перезапуститься им, сохранив сокет свободным.
+    fn maybe_reexec(&self, client_exe: &str, then: &str) -> bool {
+        let Ok(own) = std::fs::read_link("/proc/self/exe") else { return false };
+        let own = own.to_string_lossy().into_owned();
+        let deleted = own.ends_with(" (deleted)");
+        let own_clean = own.trim_end_matches(" (deleted)").to_string();
+        let target = if !client_exe.is_empty() && client_exe != own_clean {
+            client_exe.to_string()
+        } else if deleted {
+            own_clean
+        } else {
+            return false;
+        };
+        if !std::path::Path::new(&target).exists() {
+            return false;
+        }
+        use std::os::unix::process::CommandExt;
+        let _ = std::fs::remove_file(crate::ipc::socket_path());
+        let err = std::process::Command::new(&target).args(["daemon", "--then", then]).exec();
+        eprintln!("copyboard: не удалось перезапуститься: {err}");
+        false
+    }
+
+    // ---------------- показ и скрытие ----------------
+
+    fn show(self: &Rc<Self>, page: &str) {
+        if self.win.is_visible() {
+            self.stack.set_visible_child_name(page);
+            self.win.present();
+            return;
+        }
+        if let Some(x) = &self.x {
+            let w = x.active_window();
+            self.prev_window.set(w);
+            *self.prev_class.borrow_mut() = w.map(|w| x.wm_class(w)).unwrap_or_default();
+        }
+        if self.dirty.get() {
+            self.refresh();
+        }
+        self.checked.borrow_mut().clear();
+        self.anchor.set(None);
+        self.search.set_text("");
+        self.filter_btns[0].set_active(true);
+        self.stack.set_visible_child_name(page);
+        self.select_first();
+        self.scroll.vadjustment().set_value(0.0);
+        self.place_window();
+        self.was_active.set(false);
+        self.win.present();
+        self.search.grab_focus();
+        // своя скруглённая рамка — рамку bspwm убрать
+        let ui = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(120), move || {
+            let Some(x) = &ui.x else { return };
+            if let Some(w) = x.active_window()
+                && x.wm_class(w) == "copyboard"
+            {
+                let _ = std::process::Command::new("bspc")
+                    .args(["config", "-n", &format!("0x{w:08X}"), "border_width", "0"])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        });
+    }
+
+    fn hide(&self) {
+        self.win.set_visible(false);
+        self.stack.set_visible_child_name("list");
+        self.was_active.set(false);
+    }
+
+    /// Положение окна: одноразовое правило bspwm перед показом.
+    fn place_window(&self) {
+        let cfg = self.cfg.borrow();
+        self.win.set_default_size(cfg.width, cfg.height);
+        let Some(display) = gdk::Display::default() else { return };
+        let (px, py) = self.x.as_ref().and_then(|x| x.pointer()).unwrap_or((0, 0));
+        let monitors = display.monitors();
+        let mut geo = None;
+        for i in 0..monitors.n_items() {
+            let Some(m) = monitors.item(i).and_downcast::<gdk::Monitor>() else { continue };
+            let g = m.geometry();
+            let s = m.scale_factor();
+            let (x, y, w, h) = (g.x() * s, g.y() * s, g.width() * s, g.height() * s);
+            if geo.is_none() || (px >= x && px < x + w && py >= y && py < y + h) {
+                geo = Some((x, y, w, h, s));
+            }
+        }
+        let Some((mx, my, mw, mh, s)) = geo else { return };
+        let (w, h) = ((cfg.width * s).min(mw - 20), (cfg.height * s).min(mh - 20));
+        let (x, y) = match cfg.position {
+            Position::Center => (mx + (mw - w) / 2, my + (mh - h) / 2),
+            Position::Top => (mx + (mw - w) / 2, my + mh / 12),
+            Position::Cursor => (
+                (px - w / 2).clamp(mx + 10, mx + mw - w - 10),
+                (py - 30).clamp(my + 10, my + mh - h - 10),
+            ),
+        };
+        // класс окна — copyboard (glib::set_prgname); прежнее неиспользованное правило убрать
+        let _ = std::process::Command::new("bspc").args(["rule", "-r", "copyboard:*:*"]).status();
+        let rect = format!("rectangle={w}x{h}+{x}+{y}");
+        let _ = std::process::Command::new("bspc")
+            .args(["rule", "-a", "copyboard", "-o", "state=floating", "sticky=on", "focus=on", &rect])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    // ---------------- сигналы ----------------
+
+    fn connect_signals(
+        self: &Rc<Self>,
+        clear_btn: &gtk4::Button,
+        settings_btn: &gtk4::Button,
+        sel: [&gtk4::Button; 6],
+        edit: [&gtk4::Button; 4],
+        fr: [&gtk4::Button; 2],
+    ) {
+        let ui = self.clone();
+        self.search.connect_search_changed(move |_| ui.on_filter_changed());
+        let ui = self.clone();
+        self.search.connect_activate(move |_| ui.activate_selected(PasteFmt::Original));
+
+        for (i, b) in self.filter_btns.iter().enumerate() {
+            let ui = self.clone();
+            b.connect_toggled(move |b| {
+                if b.is_active() {
+                    ui.filter.set(FILTERS[i].0);
+                    ui.on_filter_changed();
+                }
+            });
+        }
+
+        let ui = self.clone();
+        clear_btn.connect_clicked(move |_| ui.clear(false));
+        let ui = self.clone();
+        settings_btn.connect_clicked(move |_| ui.stack.set_visible_child_name("settings"));
+
+        let ui = self.clone();
+        self.list.set_filter_func(move |row| ui.row_visible(row));
+        let ui = self.clone();
+        self.list.connect_row_activated(move |_, row| {
+            if let Some(id) = ui.id_at(row.index()) {
+                ui.clear_selection();
+                ui.paste_item(id, PasteFmt::Original, true);
+            }
+        });
+
+        // Ctrl+клик — выделить по одной, Shift+клик — промежуток (до обычной активации строки)
+        let click = gtk4::GestureClick::builder().button(1).build();
+        click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let ui = self.clone();
+        click.connect_pressed(move |g, _, _, y| {
+            let st = g.current_event_state();
+            let ctrl = st.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = st.contains(gdk::ModifierType::SHIFT_MASK);
+            if !ctrl && !shift {
+                return;
+            }
+            let Some(row) = ui.list.row_at_y(y as i32) else { return };
+            g.set_state(gtk4::EventSequenceState::Claimed);
+            if shift {
+                ui.select_range_to(&row, ctrl);
+            } else {
+                ui.toggle_check(&row);
+            }
+        });
+        self.list.add_controller(click);
+
+        // подсказки «?» открываются при наведении
+        self.hover_popover();
+
+        let [sel_all, sel_paste, sel_merge, sel_pin, sel_del, sel_none] = sel;
+        let ui = self.clone();
+        sel_none.connect_clicked(move |_| ui.clear_selection());
+        let ui = self.clone();
+        sel_all.connect_clicked(move |_| ui.check_all_visible());
+        let ui = self.clone();
+        sel_paste.connect_clicked(move |_| ui.paste_joined());
+        let ui = self.clone();
+        sel_merge.connect_clicked(move |_| ui.merge_checked());
+        let ui = self.clone();
+        sel_pin.connect_clicked(move |_| {
+            let ids = ui.targets();
+            let all_pinned = ui.items.borrow().iter().filter(|i| ids.contains(&i.id)).all(|i| i.pinned);
+            let _ = ui.store.set_pinned(&ids, !all_pinned);
+            ui.refresh();
+        });
+        let ui = self.clone();
+        sel_del.connect_clicked(move |_| ui.delete_ids(ui.targets()));
+
+        let [edit_back, edit_new, edit_paste, edit_save] = edit;
+        let ui = self.clone();
+        edit_back.connect_clicked(move |_| ui.stack.set_visible_child_name("list"));
+        let ui = self.clone();
+        edit_save.connect_clicked(move |_| ui.save_edit(false, false));
+        let ui = self.clone();
+        edit_new.connect_clicked(move |_| ui.save_edit(true, false));
+        let ui = self.clone();
+        edit_paste.connect_clicked(move |_| ui.save_edit(false, true));
+
+        let [fr_back, fr_apply] = fr;
+        let ui = self.clone();
+        fr_back.connect_clicked(move |_| ui.stack.set_visible_child_name("list"));
+        let ui = self.clone();
+        fr_apply.connect_clicked(move |_| ui.apply_replace());
+        let ui = self.clone();
+        self.fr_with.connect_activate(move |_| ui.apply_replace());
+
+        let ui = self.clone();
+        self.toast_undo.connect_clicked(move |_| ui.do_undo());
+
+        // прятать при потере фокуса (только на странице списка)
+        let ui = self.clone();
+        self.win.connect_is_active_notify(move |w| {
+            if w.is_active() {
+                ui.was_active.set(true);
+                return;
+            }
+            if !ui.was_active.get() || !ui.cfg.borrow().hide_on_focus_out {
+                return;
+            }
+            let ui2 = ui.clone();
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                let page = ui2.stack.visible_child_name().unwrap_or_default();
+                if ui2.win.is_visible()
+                    && !ui2.win.is_active()
+                    && !ui2.dialog_open.get()
+                    && page == "list"
+                {
+                    ui2.hide();
+                }
+            });
+        });
+
+        let key = gtk4::EventControllerKey::new();
+        key.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let ui = self.clone();
+        key.connect_key_pressed(move |_, k, _, m| ui.on_key(k, m));
+        self.win.add_controller(key);
+    }
+
+    fn install_actions(self: &Rc<Self>) {
+        let add = |name: &str, f: Box<dyn Fn(String)>| {
+            let a = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+            a.connect_activate(move |_, p| f(parse_target(p)));
+            self.win.add_action(&a);
+        };
+        let ui = self.clone();
+        add(
+            "paste-as",
+            Box::new(move |t| {
+                let (id, f) = t.split_once('|').unwrap_or(("", ""));
+                if let (Ok(id), Some(f)) = (id.parse(), PasteFmt::from_id(f)) {
+                    ui.paste_item(id, f, true);
+                }
+            }),
+        );
+        let ui = self.clone();
+        add(
+            "copy",
+            Box::new(move |t| {
+                if let Ok(id) = t.parse() {
+                    ui.paste_item(id, PasteFmt::Original, false);
+                }
+            }),
+        );
+        let ui = self.clone();
+        add(
+            "edit",
+            Box::new(move |t| {
+                if let Ok(id) = t.parse() {
+                    ui.open_editor(id);
+                }
+            }),
+        );
+        let ui = self.clone();
+        add(
+            "pin",
+            Box::new(move |t| {
+                if let Ok(id) = t.parse() {
+                    ui.toggle_pin(id);
+                }
+            }),
+        );
+        let ui = self.clone();
+        add(
+            "delete",
+            Box::new(move |t| {
+                if let Ok(id) = t.parse() {
+                    ui.delete_ids(vec![id]);
+                }
+            }),
+        );
+        let ui = self.clone();
+        add(
+            "save",
+            Box::new(move |t| {
+                if let Ok(id) = t.parse() {
+                    ui.save_to_file(id);
+                }
+            }),
+        );
+        let ui = self.clone();
+        add(
+            "edit-op",
+            Box::new(move |t| {
+                if let Some(op) = EditOp::from_id(&t) {
+                    ui.apply_op(op);
+                }
+            }),
+        );
+
+        let simple = |name: &str, f: Box<dyn Fn()>| {
+            let a = gio::SimpleAction::new(name, None);
+            a.connect_activate(move |_, _| f());
+            self.win.add_action(&a);
+        };
+        let ui = self.clone();
+        simple("clear-all", Box::new(move || ui.clear(true)));
+        let ui = self.clone();
+        simple("replace", Box::new(move || ui.open_replace()));
+        let ui = self.clone();
+        simple("settings", Box::new(move || ui.stack.set_visible_child_name("settings")));
+        let ui = self.clone();
+        simple("quit", Box::new(move || ui.app.quit()));
+    }
+
+    fn on_key(self: &Rc<Self>, k: gdk::Key, m: gdk::ModifierType) -> glib::Propagation {
+        use gdk::Key;
+        let ctrl = m.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = m.contains(gdk::ModifierType::SHIFT_MASK);
+        let alt = m.contains(gdk::ModifierType::ALT_MASK);
+        let page = self.stack.visible_child_name().unwrap_or_default();
+        let stop = glib::Propagation::Stop;
+        let lower = k.to_lower();
+
+        if page != "list" {
+            if k == Key::Escape {
+                self.stack.set_visible_child_name("list");
+                self.search.grab_focus();
+                return stop;
+            }
+            if page == "edit" && ctrl && (lower == Key::s || k == Key::Return || k == Key::KP_Enter) {
+                self.save_edit(false, k != Key::s && lower != Key::s);
+                return stop;
+            }
+            return glib::Propagation::Proceed;
+        }
+
+        let search_empty = self.search.text().is_empty();
+        match k {
+            Key::Escape => {
+                if self.help_btn.popover().map(|p| p.is_visible()).unwrap_or(false) {
+                    self.help_btn.popdown();
+                } else if !self.checked.borrow().is_empty() {
+                    self.clear_selection();
+                } else if !search_empty {
+                    self.search.set_text("");
+                } else {
+                    self.hide();
+                }
+                return stop;
+            }
+            Key::Return | Key::KP_Enter | Key::ISO_Enter => {
+                if ctrl {
+                    self.popup_selected_menu();
+                } else if !self.checked.borrow().is_empty() {
+                    self.paste_joined();
+                } else {
+                    self.activate_selected(if shift { PasteFmt::Plain } else { PasteFmt::Original });
+                }
+                return stop;
+            }
+            Key::Down | Key::Up | Key::Page_Down | Key::Page_Up => {
+                let d = match k {
+                    Key::Down => 1,
+                    Key::Up => -1,
+                    Key::Page_Down => 6,
+                    _ => -6,
+                };
+                if shift {
+                    // Shift+стрелки — расширить выделение от якоря
+                    if self.anchor.get().is_none() {
+                        self.anchor.set(self.selected_id());
+                    }
+                    self.move_selection(d);
+                    if let Some(row) = self.list.selected_row() {
+                        self.select_range_to(&row, false);
+                    }
+                    return stop;
+                }
+                return self.move_selection(d);
+            }
+            Key::Delete | Key::KP_Delete
+                if search_empty || ctrl || !self.checked.borrow().is_empty() =>
+            {
+                if ctrl && shift {
+                    self.clear(false);
+                } else {
+                    self.delete_ids(self.targets());
+                }
+                return stop;
+            }
+            Key::Menu => {
+                self.popup_selected_menu();
+                return stop;
+            }
+            Key::F10 if shift => {
+                self.popup_selected_menu();
+                return stop;
+            }
+            Key::space if ctrl => {
+                if let Some(row) = self.list.selected_row() {
+                    self.toggle_check(&row);
+                }
+                return stop;
+            }
+            _ => {}
+        }
+        if alt && let Some(d) = k.to_unicode().and_then(|c| c.to_digit(10)) {
+            if d >= 1 {
+                let visible: Vec<i64> = self.visible_ids();
+                if let Some(&id) = visible.get(d as usize - 1) {
+                    self.paste_item(id, PasteFmt::Original, true);
+                }
+            }
+            return stop;
+        }
+        if ctrl {
+            // кириллица на тех же клавишах: е=t, у=e … сверяем по коду клавиши через латиницу
+            match lower {
+                Key::e => self.selected_id().map(|id| self.open_editor(id)),
+                Key::p => Some(self.pin_targets()),
+                Key::f => Some({
+                    self.search.grab_focus();
+                }),
+                Key::z => Some(self.do_undo()),
+                Key::comma => Some(self.stack.set_visible_child_name("settings")),
+                Key::h => Some(self.open_replace()),
+                Key::a if search_empty || !self.search.has_focus() => Some(self.check_all_visible()),
+                Key::c if self.search.selection_bounds().is_none() => {
+                    self.selected_id().map(|id| self.paste_item(id, PasteFmt::Original, false))
+                }
+                Key::Tab | Key::ISO_Left_Tab => Some(self.cycle_filter(if shift { -1 } else { 1 })),
+                _ => return glib::Propagation::Proceed,
+            };
+            return stop;
+        }
+        glib::Propagation::Proceed
+    }
+
+    // ---------------- список ----------------
+
+    fn refresh(self: &Rc<Self>) {
+        let keep = self.selected_id();
+        let items = match self.store.list(self.cfg.borrow().pinned_on_top) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("copyboard: {e}");
+                return;
+            }
+        };
+        {
+            let ids: BTreeSet<i64> = items.iter().map(|i| i.id).collect();
+            self.textures.borrow_mut().retain(|id, _| ids.contains(id));
+            self.checked.borrow_mut().retain(|id| ids.contains(id));
+        }
+        *self.items.borrow_mut() = items.clone();
+        self.list.remove_all();
+        self.chips.borrow_mut().clear();
+        for it in &items {
+            let row = self.build_row(it);
+            self.list.append(&row);
+        }
+        self.dirty.set(false);
+        self.list.invalidate_filter();
+        let restored = keep.and_then(|id| {
+            let idx = items.iter().position(|i| i.id == id)?;
+            let row = self.list.row_at_index(idx as i32)?;
+            row.is_child_visible().then(|| self.list.select_row(Some(&row)))
+        });
+        if restored.is_none() {
+            self.select_first();
+        }
+        self.sync_checked();
+    }
+
+    fn build_row(self: &Rc<Self>, it: &Item) -> gtk4::ListBoxRow {
+        let cfg = self.cfg.borrow();
+        let row = gtk4::ListBoxRow::new();
+        row.add_css_class("card");
+        if it.pinned {
+            row.add_css_class("pinned");
+        }
+        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+
+        let id = it.id;
+        // значок типа слева; у выделенной записи — галочка
+        let (icon, kind_class, tip) = match it.kind {
+            Kind::Text if it.html.is_some() => ("text-x-generic-symbolic", "k-text", "Текст с оформлением"),
+            Kind::Text => ("text-x-generic-symbolic", "k-text", "Текст"),
+            Kind::Image => ("insert-image-symbolic", "k-image", "Картинка"),
+            Kind::Files => ("folder-symbolic", "k-files", "Файлы"),
+        };
+        let chip_img = gtk4::Image::from_icon_name(icon);
+        let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        chip.add_css_class("chip");
+        chip.add_css_class(kind_class);
+        chip.set_valign(gtk4::Align::Start);
+        chip.set_tooltip_text(Some(&format!("{tip} · Ctrl+клик — выделить")));
+        chip.set_halign(gtk4::Align::Start);
+        chip_img.set_halign(gtk4::Align::Center);
+        chip_img.set_valign(gtk4::Align::Center);
+        chip_img.set_hexpand(false);
+        chip_img.set_vexpand(true);
+        chip.set_hexpand(false);
+        chip.append(&chip_img);
+        hbox.append(&chip);
+        self.chips.borrow_mut().push((chip_img, icon));
+
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        content.set_hexpand(true);
+        let detail;
+        match it.kind {
+            Kind::Text => {
+                let lines = cfg.preview_lines.max(1) as usize;
+                let preview: String = it
+                    .text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(lines)
+                    .map(|l| l.chars().take(300).collect::<String>().replace('\t', "    "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let l = gtk4::Label::builder()
+                    .label(&preview)
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(pango::WrapMode::WordChar)
+                    .lines(lines as i32)
+                    .ellipsize(pango::EllipsizeMode::End)
+                    .max_width_chars(30)
+                    .build();
+                if cfg.mono_items {
+                    l.add_css_class("mono");
+                }
+                content.append(&l);
+                let n = it.text.lines().count().max(1) as i64;
+                let chars = it.text.chars().count() as i64;
+                detail = if n > 1 {
+                    format!("{n} {}", fmt::plural(n, "строка", "строки", "строк"))
+                } else {
+                    format!("{chars} {}", fmt::plural(chars, "символ", "символа", "символов"))
+                };
+            }
+            Kind::Image => {
+                if let Some(tex) = self.texture(it, cfg.thumb_height, cfg.width - 130) {
+                    let pic = gtk4::Picture::for_paintable(&tex);
+                    pic.set_can_shrink(false);
+                    pic.set_halign(gtk4::Align::Start);
+                    pic.add_css_class("thumb");
+                    content.append(&pic);
+                } else {
+                    content.append(&label("Картинка", &["dimmed"]));
+                }
+                detail = format!("{}×{} · {}", it.width, it.height, fmt::human_size(it.size));
+            }
+            Kind::Files => {
+                for u in it.uris.iter().take(4) {
+                    let p = store::uri_to_path(u);
+                    let name = std::path::Path::new(&p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(p.clone());
+                    let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                    let is_dir = std::path::Path::new(&p).is_dir();
+                    let icon = gtk4::Image::from_icon_name(if is_dir {
+                        "folder-symbolic"
+                    } else {
+                        "text-x-generic-symbolic"
+                    });
+                    icon.add_css_class("kind");
+                    line.append(&icon);
+                    let l = label(&name, &[]);
+                    l.set_ellipsize(pango::EllipsizeMode::Middle);
+                    l.set_tooltip_text(Some(&p));
+                    line.append(&l);
+                    content.append(&line);
+                }
+                let n = it.uris.len() as i64;
+                if n > 4 {
+                    content.append(&label(&format!("… и ещё {}", n - 4), &["dimmed"]));
+                }
+                let dir = it
+                    .uris
+                    .first()
+                    .map(|u| store::uri_to_path(u))
+                    .and_then(|p| {
+                        std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_default();
+                detail = format!("{n} {} · {dir}", fmt::plural(n, "файл", "файла", "файлов"));
+            }
+        }
+        if cfg.show_meta {
+            let mut meta = vec![ago(it.created)];
+            if it.pinned {
+                meta.insert(0, "закреплено".into());
+            }
+            if !it.source.is_empty() {
+                meta.push(it.source.clone());
+            }
+            meta.push(detail);
+            let meta_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            let ml = label(&meta.join(" · "), &["meta"]);
+            ml.set_ellipsize(pango::EllipsizeMode::End);
+            meta_box.append(&ml);
+            content.append(&meta_box);
+        }
+        hbox.append(&content);
+
+        let side = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        side.set_valign(gtk4::Align::Start);
+        let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        actions.add_css_class("actions");
+        let pin = icon_button(
+            "cb-pin-symbolic",
+            if it.pinned { "Открепить (Ctrl+P)" } else { "Закрепить (Ctrl+P)" },
+        );
+        pin.set_action_name(Some("win.pin"));
+        pin.set_action_target_value(Some(&id.to_string().to_variant()));
+        actions.append(&pin);
+        if it.kind != Kind::Image {
+            let edit = icon_button("cb-edit-symbolic", "Изменить (Ctrl+E)");
+            edit.set_action_name(Some("win.edit"));
+            edit.set_action_target_value(Some(&id.to_string().to_variant()));
+            actions.append(&edit);
+        }
+        let formats = gtk4::MenuButton::builder()
+            .icon_name("edit-paste-symbolic")
+            .tooltip_text("Вставить как… (Ctrl+Enter)")
+            .build();
+        let ui = self.clone();
+        formats.set_create_popup_func(move |mb| {
+            if let Some(it) = ui.item(id) {
+                mb.set_menu_model(Some(&ui.item_menu(&it)));
+            }
+        });
+        actions.append(&formats);
+        let del = icon_button("window-close-symbolic", "Удалить (Del)");
+        del.set_action_name(Some("win.delete"));
+        del.set_action_target_value(Some(&id.to_string().to_variant()));
+        actions.append(&del);
+        side.append(&actions);
+        if it.pinned {
+            let mark = gtk4::Image::from_icon_name("cb-pin-symbolic");
+            mark.add_css_class("pin-mark");
+            mark.set_halign(gtk4::Align::End);
+            mark.set_tooltip_text(Some("Закреплено"));
+            side.append(&mark);
+        }
+        hbox.append(&side);
+        row.set_child(Some(&hbox));
+
+        // правая кнопка — меню записи
+        let click = gtk4::GestureClick::builder().button(3).build();
+        let ui = self.clone();
+        let row_w = row.downgrade();
+        click.connect_pressed(move |_, _, x, y| {
+            if let Some(r) = row_w.upgrade() {
+                ui.list.select_row(Some(&r));
+                ui.popup_menu(&r, id, Some((x, y)));
+            }
+        });
+        row.add_controller(click);
+        row
+    }
+
+    /// Миниатюра нужного размера (кэш по id).
+    fn texture(&self, it: &Item, max_h: i32, max_w: i32) -> Option<gdk::Texture> {
+        if let Some(t) = self.textures.borrow().get(&it.id) {
+            return Some(t.clone());
+        }
+        let img = image::load_from_memory(it.thumb.as_deref()?).ok()?;
+        let (w, h) = (img.width() as f64, img.height() as f64);
+        let scale = (max_h.max(32) as f64 / h).min(max_w.max(64) as f64 / w).min(1.0);
+        let (tw, th) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
+        let rgba = img.resize_exact(tw, th, image::imageops::FilterType::Triangle).to_rgba8();
+        let tex: gdk::Texture = gdk::MemoryTexture::new(
+            tw as i32,
+            th as i32,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(rgba.into_raw()),
+            tw as usize * 4,
+        )
+        .upcast();
+        self.textures.borrow_mut().insert(it.id, tex.clone());
+        Some(tex)
+    }
+
+    fn item_menu(&self, it: &Item) -> gio::Menu {
+        let id = it.id.to_string();
+        let menu = gio::Menu::new();
+        let paste = gio::Menu::new();
+        for f in PasteFmt::for_kind(it.kind, it.html.is_some()) {
+            let mi = gio::MenuItem::new(Some(f.label()), None);
+            mi.set_action_and_target_value(
+                Some("win.paste-as"),
+                Some(&format!("{}|{}", it.id, f.id()).to_variant()),
+            );
+            paste.append_item(&mi);
+        }
+        menu.append_section(Some("Вставить"), &paste);
+        let other = gio::Menu::new();
+        let add = |m: &gio::Menu, text: &str, action: &str| {
+            let mi = gio::MenuItem::new(Some(text), None);
+            mi.set_action_and_target_value(Some(action), Some(&id.to_variant()));
+            m.append_item(&mi);
+        };
+        add(&other, "Скопировать, не вставляя", "win.copy");
+        if it.kind != Kind::Image {
+            add(&other, "Изменить…", "win.edit");
+        }
+        add(&other, if it.pinned { "Открепить" } else { "Закрепить" }, "win.pin");
+        add(&other, "Сохранить в файл…", "win.save");
+        menu.append_section(None, &other);
+        let del = gio::Menu::new();
+        add(&del, "Удалить", "win.delete");
+        menu.append_section(None, &del);
+        menu
+    }
+
+    fn popup_menu(&self, row: &gtk4::ListBoxRow, id: i64, at: Option<(f64, f64)>) {
+        let Some(it) = self.item(id) else { return };
+        let pop = gtk4::PopoverMenu::from_model(Some(&self.item_menu(&it)));
+        pop.set_parent(row);
+        pop.set_has_arrow(false);
+        let (x, y) = at.unwrap_or((row.width() as f64 - 40.0, 20.0));
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
+    }
+
+    fn popup_selected_menu(&self) {
+        if let Some(row) = self.list.selected_row()
+            && let Some(id) = self.id_at(row.index())
+        {
+            self.popup_menu(&row, id, None);
+        }
+    }
+
+    fn row_visible(&self, row: &gtk4::ListBoxRow) -> bool {
+        let items = self.items.borrow();
+        let Some(it) = items.get(row.index() as usize) else { return false };
+        let ok = match self.filter.get() {
+            Filter::All => true,
+            Filter::Text => it.kind == Kind::Text,
+            Filter::Images => it.kind == Kind::Image,
+            Filter::Files => it.kind == Kind::Files,
+            Filter::Pinned => it.pinned,
+        };
+        if !ok {
+            return false;
+        }
+        let q = self.search.text().to_lowercase();
+        q.split_whitespace().all(|w| it.search_key.contains(w))
+    }
+
+    fn on_filter_changed(&self) {
+        self.list.invalidate_filter();
+        let sel_ok = self.list.selected_row().map(|r| r.is_child_visible()).unwrap_or(false);
+        if !sel_ok {
+            self.select_first();
+        }
+        self.scroll.vadjustment().set_value(0.0);
+        self.update_counts();
+    }
+
+    fn cycle_filter(&self, d: i32) {
+        let i = FILTERS.iter().position(|f| f.0 == self.filter.get()).unwrap_or(0) as i32;
+        let n = FILTERS.len() as i32;
+        self.filter_btns[((i + d).rem_euclid(n)) as usize].set_active(true);
+    }
+
+    fn visible_rows(&self) -> Vec<gtk4::ListBoxRow> {
+        let mut v = Vec::new();
+        let mut i = 0;
+        while let Some(r) = self.list.row_at_index(i) {
+            if r.is_child_visible() {
+                v.push(r);
+            }
+            i += 1;
+        }
+        v
+    }
+
+    fn visible_ids(&self) -> Vec<i64> {
+        self.visible_rows().iter().filter_map(|r| self.id_at(r.index())).collect()
+    }
+
+    fn select_first(&self) {
+        match self.visible_rows().first() {
+            Some(r) => self.list.select_row(Some(r)),
+            None => self.list.unselect_all(),
+        }
+    }
+
+    fn move_selection(&self, delta: i32) -> glib::Propagation {
+        let rows = self.visible_rows();
+        if rows.is_empty() {
+            return glib::Propagation::Stop;
+        }
+        let cur = self
+            .list
+            .selected_row()
+            .and_then(|s| rows.iter().position(|r| r == &s))
+            .map(|p| p as i32)
+            .unwrap_or(-1);
+        let next = (cur + delta).clamp(0, rows.len() as i32 - 1) as usize;
+        let row = &rows[next];
+        self.list.select_row(Some(row));
+        self.scroll_to(row);
+        glib::Propagation::Stop
+    }
+
+    fn scroll_to(&self, row: &gtk4::ListBoxRow) {
+        let Some(b) = row.compute_bounds(&self.list) else { return };
+        let adj = self.scroll.vadjustment();
+        let (y, h) = (b.y() as f64, b.height() as f64);
+        if y < adj.value() {
+            adj.set_value(y - 4.0);
+        } else if y + h > adj.value() + adj.page_size() {
+            adj.set_value(y + h - adj.page_size() + 4.0);
+        }
+    }
+
+    fn id_at(&self, idx: i32) -> Option<i64> {
+        self.items.borrow().get(idx as usize).map(|i| i.id)
+    }
+
+    fn item(&self, id: i64) -> Option<Item> {
+        self.items.borrow().iter().find(|i| i.id == id).cloned()
+    }
+
+    fn selected_id(&self) -> Option<i64> {
+        self.list
+            .selected_row()
+            .filter(|r| r.is_child_visible())
+            .and_then(|r| self.id_at(r.index()))
+    }
+
+    /// Выбранные галочками, иначе — запись под курсором.
+    fn targets(&self) -> Vec<i64> {
+        let checked: Vec<i64> = self.checked.borrow().iter().copied().collect();
+        if !checked.is_empty() {
+            return checked;
+        }
+        self.selected_id().into_iter().collect()
+    }
+
+    fn update_counts(&self) {
+        let total = self.items.borrow().len() as i64;
+        let shown = self.visible_rows().len() as i64;
+        let word = fmt::plural(total, "запись", "записи", "записей");
+        self.count_label.set_text(&if shown == total {
+            format!("{total} {word}")
+        } else {
+            format!("{shown} из {total}")
+        });
+        let n = self.checked.borrow().len() as i64;
+        self.sel_label.set_text(&format!("Выделено: {n}"));
+    }
+
+    /// Подсветить выделенные строки и показать панель действий.
+    fn sync_checked(&self) {
+        let checked = self.checked.borrow().clone();
+        let items = self.items.borrow();
+        let chips = self.chips.borrow();
+        let mut i = 0;
+        while let Some(row) = self.list.row_at_index(i) {
+            let on = items.get(i as usize).map(|it| checked.contains(&it.id)).unwrap_or(false);
+            if on {
+                row.add_css_class("checked");
+            } else {
+                row.remove_css_class("checked");
+            }
+            if let Some((img, icon)) = chips.get(i as usize) {
+                img.set_icon_name(Some(if on { "object-select-symbolic" } else { icon }));
+            }
+            i += 1;
+        }
+        drop(items);
+        drop(chips);
+        self.sel_bar.set_reveal_child(!checked.is_empty());
+        self.update_counts();
+    }
+
+    fn clear_selection(&self) {
+        self.checked.borrow_mut().clear();
+        self.anchor.set(None);
+        self.sync_checked();
+    }
+
+    /// Ctrl+клик: добавить или убрать запись из выделения.
+    fn toggle_check(&self, row: &gtk4::ListBoxRow) {
+        let Some(id) = self.id_at(row.index()) else { return };
+        {
+            let mut c = self.checked.borrow_mut();
+            if !c.remove(&id) {
+                c.insert(id);
+            }
+        }
+        self.anchor.set(Some(id));
+        self.list.select_row(Some(row));
+        self.sync_checked();
+    }
+
+    /// Shift: выделить всё от якоря до строки (с Ctrl — добавить к уже выделенному).
+    fn select_range_to(&self, row: &gtk4::ListBoxRow, additive: bool) {
+        let rows = self.visible_rows();
+        let Some(to) = rows.iter().position(|r| r == row) else { return };
+        let anchor_id = self.anchor.get().or_else(|| self.selected_id());
+        let from = anchor_id
+            .and_then(|a| rows.iter().position(|r| self.id_at(r.index()) == Some(a)))
+            .unwrap_or(to);
+        let (lo, hi) = (from.min(to), from.max(to));
+        {
+            let mut c = self.checked.borrow_mut();
+            if !additive {
+                c.clear();
+            }
+            for r in &rows[lo..=hi] {
+                if let Some(id) = self.id_at(r.index()) {
+                    c.insert(id);
+                }
+            }
+        }
+        if self.anchor.get().is_none() {
+            self.anchor.set(anchor_id);
+        }
+        self.list.select_row(Some(row));
+        self.scroll_to(row);
+        self.sync_checked();
+    }
+
+    fn check_all_visible(&self) {
+        let ids = self.visible_ids();
+        let all = {
+            let c = self.checked.borrow();
+            ids.iter().all(|id| c.contains(id))
+        };
+        if all {
+            self.checked.borrow_mut().clear();
+        } else {
+            self.checked.borrow_mut().extend(ids);
+        }
+        self.sync_checked();
+    }
+
+    fn pin_targets(self: &Rc<Self>) {
+        let ids = self.targets();
+        let all_pinned = self.items.borrow().iter().filter(|i| ids.contains(&i.id)).all(|i| i.pinned);
+        let _ = self.store.set_pinned(&ids, !all_pinned);
+        self.refresh();
+    }
+
+    /// «?» в шапке: открыть при наведении, закрыть, когда курсор ушёл и с кнопки, и с подсказки.
+    fn hover_popover(self: &Rc<Self>) {
+        let Some(pop) = self.help_btn.popover() else { return };
+        pop.set_autohide(false);
+        let hovered = Rc::new(Cell::new(0u8));
+        let watch = |w: &gtk4::Widget, bit: u8| {
+            let m = gtk4::EventControllerMotion::new();
+            let (h, ui) = (hovered.clone(), self.clone());
+            m.connect_enter(move |_, _, _| {
+                h.set(h.get() | bit);
+                let (h2, ui2) = (h.clone(), ui.clone());
+                glib::timeout_add_local_once(Duration::from_millis(250), move || {
+                    if h2.get() != 0 && ui2.win.is_visible() {
+                        ui2.help_btn.popup();
+                    }
+                });
+            });
+            let (h, ui) = (hovered.clone(), self.clone());
+            m.connect_leave(move |_| {
+                h.set(h.get() & !bit);
+                let (h2, ui2) = (h.clone(), ui.clone());
+                glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                    if h2.get() == 0 {
+                        ui2.help_btn.popdown();
+                    }
+                });
+            });
+            w.add_controller(m);
+        };
+        watch(self.help_btn.upcast_ref(), 1);
+        watch(pop.upcast_ref(), 2);
+    }
+
+    // ---------------- буфер обмена ----------------
+
+    fn watch_clipboard(self: &Rc<Self>) {
+        let Some(display) = gdk::Display::default() else { return };
+        let cb = display.clipboard();
+        let ui = self.clone();
+        cb.connect_changed(move |cb| ui.capture(cb));
+        // то, что уже лежит в буфере при запуске
+        self.capture(&cb);
+    }
+
+    fn capture(self: &Rc<Self>, cb: &gdk::Clipboard) {
+        if cb.is_local() {
+            return;
+        }
+        let generation = self.capture_gen.get() + 1;
+        self.capture_gen.set(generation);
+        let mut source = self.x.as_ref().map(|x| x.active_class()).unwrap_or_default();
+        if source == "copyboard" {
+            source.clear();
+        }
+        if self.cfg.borrow().is_ignored(&source) {
+            return;
+        }
+        let ui = self.clone();
+        let cb = cb.clone();
+        glib::spawn_future_local(async move {
+            // программы иногда объявляют форматы чуть позже
+            glib::timeout_future(Duration::from_millis(30)).await;
+            if generation != ui.capture_gen.get() {
+                return;
+            }
+            let (want_images, max_mb, thumb_h) = {
+                let c = ui.cfg.borrow();
+                (c.store_images, c.max_image_mb, c.thumb_height)
+            };
+            let Some(cap) = clip::read(&cb, want_images).await else { return };
+            let new = match cap {
+                Captured::Text { text, html } => NewItem::Text { text, html },
+                Captured::Files { uris } => NewItem::Files { uris },
+                Captured::Image { png } => {
+                    if png.len() as f64 > max_mb * 1024.0 * 1024.0 {
+                        return;
+                    }
+                    let res = gio::spawn_blocking(move || {
+                        clip::thumbnail(&png, thumb_h as u32).map(|t| (png, t))
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok((png, (thumb, width, height)))) => {
+                            NewItem::Image { png, thumb, width, height }
+                        }
+                        _ => return,
+                    }
+                }
+            };
+            if ui.store.add(new, &source).is_ok() {
+                let _ = ui.store.trim(ui.cfg.borrow().max_items);
+                ui.dirty.set(true);
+                if ui.win.is_visible() {
+                    ui.refresh();
+                }
+            }
+        });
+    }
+
+    fn set_clipboard(&self, provider: &gdk::ContentProvider) -> bool {
+        let Some(display) = gdk::Display::default() else { return false };
+        display.clipboard().set_content(Some(provider)).is_ok()
+    }
+
+    /// Положить запись в буфер в нужном формате и (если надо) вставить.
+    fn paste_item(self: &Rc<Self>, id: i64, f: PasteFmt, paste: bool) {
+        let Some(it) = self.item(id) else { return };
+        let provider = match it.kind {
+            Kind::Text => {
+                let out = fmt::text_for_paste(&it.text, it.html.as_deref(), f);
+                Some(clip::provider_text(&out.text, out.html.as_deref()))
+            }
+            Kind::Files => match f {
+                PasteFmt::Paths | PasteFmt::Plain => Some(clip::provider_text(&it.text, None)),
+                PasteFmt::Names => {
+                    let names: Vec<String> = it
+                        .text
+                        .lines()
+                        .map(|p| {
+                            std::path::Path::new(p)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or(p.to_string())
+                        })
+                        .collect();
+                    Some(clip::provider_text(&names.join("\n"), None))
+                }
+                _ => Some(clip::provider_files(&it.uris)),
+            },
+            Kind::Image => match self.store.image(id) {
+                Ok(Some(png)) => match f {
+                    PasteFmt::ImageFile | PasteFmt::ImagePath => match save_png(id, &png) {
+                        Ok(path) if f == PasteFmt::ImagePath => Some(clip::provider_text(&path, None)),
+                        Ok(path) => Some(clip::provider_files(&[store::path_to_uri(&path)])),
+                        Err(e) => {
+                            self.toast(&format!("Не удалось сохранить: {e}"), None);
+                            None
+                        }
+                    },
+                    _ => clip::provider_image(png).ok(),
+                },
+                _ => None,
+            },
+        };
+        let Some(provider) = provider else { return };
+        if !self.set_clipboard(&provider) {
+            self.toast("Не удалось занять буфер обмена", None);
+            return;
+        }
+        if self.cfg.borrow().move_used_to_top {
+            let _ = self.store.touch(id);
+            self.dirty.set(true);
+        }
+        self.finish(paste);
+    }
+
+    fn finish(&self, paste: bool) {
+        let target = self.prev_window.get();
+        let terminal = self.cfg.borrow().is_terminal(&self.prev_class.borrow());
+        self.hide();
+        if paste && self.cfg.borrow().auto_paste {
+            x11::paste_into(target, terminal);
+        }
+    }
+
+    fn activate_selected(self: &Rc<Self>, f: PasteFmt) {
+        if let Some(id) = self.selected_id() {
+            self.paste_item(id, f, true);
+        }
+    }
+
+    /// Выбранные записи в порядке копирования (старые первыми).
+    fn checked_items(&self) -> Vec<Item> {
+        let checked = self.checked.borrow();
+        let mut v: Vec<Item> =
+            self.items.borrow().iter().filter(|i| checked.contains(&i.id)).cloned().collect();
+        v.sort_by_key(|i| i.created);
+        v
+    }
+
+    fn paste_joined(self: &Rc<Self>) {
+        let items = self.checked_items();
+        if items.is_empty() {
+            return;
+        }
+        let provider = if items.iter().all(|i| i.kind == Kind::Files) {
+            let uris: Vec<String> = items.iter().flat_map(|i| i.uris.clone()).collect();
+            clip::provider_files(&uris)
+        } else {
+            let texts: Vec<&str> =
+                items.iter().filter(|i| i.kind != Kind::Image).map(|i| i.text.as_str()).collect();
+            if texts.is_empty() {
+                self.toast("Картинки вместе не вставляются", None);
+                return;
+            }
+            clip::provider_text(&texts.join(&self.cfg.borrow().separator()), None)
+        };
+        if self.set_clipboard(&provider) {
+            self.finish(true);
+        }
+    }
+
+    fn merge_checked(self: &Rc<Self>) {
+        let items = self.checked_items();
+        let texts: Vec<&str> =
+            items.iter().filter(|i| i.kind != Kind::Image).map(|i| i.text.as_str()).collect();
+        if texts.len() < 2 {
+            self.toast("Выберите хотя бы две текстовые записи", None);
+            return;
+        }
+        let text = texts.join(&self.cfg.borrow().separator());
+        if self.store.add(NewItem::Text { text, html: None }, "copyboard").is_ok() {
+            self.clear_selection();
+            self.refresh();
+            self.select_first();
+            self.toast(&format!("Объединено записей: {}", texts.len()), None);
+        }
+    }
+
+    // ---------------- удаление и отмена ----------------
+
+    fn delete_ids(self: &Rc<Self>, ids: Vec<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let idx = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
+        if let Ok(Some(batch)) = self.store.delete(&ids) {
+            let n = ids.len() as i64;
+            self.refresh();
+            // выделить соседнюю запись
+            let rows = self.visible_rows();
+            if let Some(r) = rows.iter().find(|r| r.index() >= idx).or(rows.last()) {
+                self.list.select_row(Some(r));
+            }
+            let msg = if n == 1 {
+                "Запись удалена".to_string()
+            } else {
+                format!("Удалено {n} {}", fmt::plural(n, "запись", "записи", "записей"))
+            };
+            self.toast(&msg, Some(Undo::Delete(batch)));
+        }
+    }
+
+    fn clear(self: &Rc<Self>, with_pinned: bool) {
+        match self.store.clear(with_pinned) {
+            Ok((Some(batch), n)) => {
+                self.checked.borrow_mut().clear();
+                self.refresh();
+                let n = n as i64;
+                self.toast(
+                    &format!("Очищено: {n} {}", fmt::plural(n, "запись", "записи", "записей")),
+                    Some(Undo::Delete(batch)),
+                );
+            }
+            Ok((None, _)) => self.toast("Удалять нечего", None),
+            Err(e) => self.toast(&format!("Ошибка: {e}"), None),
+        }
+    }
+
+    fn do_undo(self: &Rc<Self>) {
+        let Some(u) = self.undo.borrow_mut().take() else { return };
+        match u {
+            Undo::Delete(batch) => {
+                let _ = self.store.undo(batch);
+            }
+            Undo::Edit(old) => {
+                for (id, text, html) in old {
+                    let _ = self.store.restore_text(id, &text, html.as_deref());
+                }
+            }
+        }
+        self.refresh();
+        self.toast("Отменено", None);
+    }
+
+    fn toast(self: &Rc<Self>, msg: &str, undo: Option<Undo>) {
+        self.toast_label.set_text(msg);
+        self.toast_undo.set_visible(undo.is_some());
+        *self.undo.borrow_mut() = undo;
+        self.toast.set_reveal_child(true);
+        if let Some(t) = self.toast_timer.borrow_mut().take() {
+            t.remove();
+        }
+        let ui = self.clone();
+        let t = glib::timeout_add_local_once(Duration::from_secs(6), move || {
+            ui.toast_timer.borrow_mut().take();
+            ui.toast.set_reveal_child(false);
+        });
+        *self.toast_timer.borrow_mut() = Some(t);
+    }
+
+    // ---------------- правка ----------------
+
+    fn toggle_pin(self: &Rc<Self>, id: i64) {
+        let pinned = self.item(id).map(|i| i.pinned).unwrap_or(false);
+        let _ = self.store.set_pinned(&[id], !pinned);
+        self.refresh();
+    }
+
+    fn open_editor(&self, id: i64) {
+        let Some(it) = self.item(id) else { return };
+        if it.kind == Kind::Image {
+            return;
+        }
+        self.editing.set(Some(id));
+        self.edit_title.set_text(if it.kind == Kind::Files {
+            "Правка: файлы (путь на строке)"
+        } else {
+            "Правка записи"
+        });
+        self.editor.set_monospace(self.cfg.borrow().mono_items);
+        self.editor.buffer().set_text(&it.text);
+        self.stack.set_visible_child_name("edit");
+        self.editor.grab_focus();
+        let buf = self.editor.buffer();
+        buf.place_cursor(&buf.start_iter());
+    }
+
+    fn save_edit(self: &Rc<Self>, as_new: bool, paste: bool) {
+        let Some(id) = self.editing.get() else { return };
+        let Some(it) = self.item(id) else { return };
+        let buf = self.editor.buffer();
+        let text = buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string();
+        let new_id = if as_new {
+            let new = match it.kind {
+                Kind::Files => NewItem::Files {
+                    uris: text.lines().map(str::trim).filter(|l| !l.is_empty()).map(store::path_to_uri).collect(),
+                },
+                _ => NewItem::Text { text: text.clone(), html: None },
+            };
+            self.store.add(new, "copyboard").ok()
+        } else if text != it.text {
+            let r = match it.kind {
+                Kind::Files => self.store.set_files(id, &text),
+                _ => self.store.set_text(id, &text),
+            };
+            r.ok().map(|_| id)
+        } else {
+            Some(id)
+        };
+        self.refresh();
+        self.stack.set_visible_child_name("list");
+        if let Some(nid) = new_id {
+            if paste {
+                self.paste_item(nid, PasteFmt::Original, true);
+            } else {
+                self.toast(if as_new { "Сохранено как новая запись" } else { "Сохранено" }, None);
+            }
+        }
+    }
+
+    /// Массовая правка: выбранные галочками или текущая запись.
+    fn apply_op(self: &Rc<Self>, op: EditOp) {
+        let ids = self.targets();
+        let mut old = Vec::new();
+        for it in self.items.borrow().iter().filter(|i| ids.contains(&i.id) && i.kind == Kind::Text) {
+            let new = op.apply(&it.text);
+            if new != it.text && self.store.set_text(it.id, &new).is_ok() {
+                old.push((it.id, it.text.clone(), it.html.clone()));
+            }
+        }
+        let n = old.len() as i64;
+        self.refresh();
+        self.toast(
+            &format!("Изменено: {n} {}", fmt::plural(n, "запись", "записи", "записей")),
+            (n > 0).then_some(Undo::Edit(old)),
+        );
+    }
+
+    fn open_replace(&self) {
+        let n = self.checked.borrow().len();
+        let scope = if n > 0 {
+            format!("Применится к выделенным записям: {n}.")
+        } else {
+            "Применится ко всем текстовым записям (закреплённым тоже).".into()
+        };
+        self.fr_status.set_text(&scope);
+        self.stack.set_visible_child_name("replace");
+        self.fr_find.grab_focus();
+    }
+
+    fn apply_replace(self: &Rc<Self>) {
+        let find = self.fr_find.text().to_string();
+        let with = self.fr_with.text().to_string();
+        let ids: Vec<i64> = if !self.checked.borrow().is_empty() {
+            self.checked.borrow().iter().copied().collect()
+        } else {
+            self.items.borrow().iter().map(|i| i.id).collect()
+        };
+        let (mut total, mut old) = (0usize, Vec::new());
+        for it in self.items.borrow().iter().filter(|i| ids.contains(&i.id) && i.kind == Kind::Text) {
+            match fmt::replace(&it.text, &find, &with, self.fr_regex.is_active(), self.fr_case.is_active()) {
+                Ok((new, n)) if n > 0 => {
+                    if self.store.set_text(it.id, &new).is_ok() {
+                        total += n;
+                        old.push((it.id, it.text.clone(), it.html.clone()));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.fr_status.set_text(&format!("Ошибка в выражении: {e}"));
+                    return;
+                }
+            }
+        }
+        let recs = old.len() as i64;
+        self.refresh();
+        self.fr_status.set_text(&format!(
+            "Замен: {total} в {recs} {}.",
+            fmt::plural(recs, "записи", "записях", "записях")
+        ));
+        if recs > 0 {
+            self.toast(&format!("Заменено: {total}"), Some(Undo::Edit(old)));
+        }
+    }
+
+    fn save_to_file(self: &Rc<Self>, id: i64) {
+        let Some(it) = self.item(id) else { return };
+        let name = match it.kind {
+            Kind::Image => "clip.png",
+            _ => "clip.txt",
+        };
+        let dialog = gtk4::FileDialog::builder().title("Сохранить запись").initial_name(name).build();
+        self.dialog_open.set(true);
+        let ui = self.clone();
+        dialog.save(Some(&self.win), gio::Cancellable::NONE, move |res| {
+            ui.dialog_open.set(false);
+            let Ok(file) = res else { return };
+            let Some(path) = file.path() else { return };
+            let data = match it.kind {
+                Kind::Image => ui.store.image(id).ok().flatten().unwrap_or_default(),
+                _ => it.text.clone().into_bytes(),
+            };
+            match std::fs::write(&path, data) {
+                Ok(()) => ui.toast(&format!("Сохранено: {}", path.display()), None),
+                Err(e) => ui.toast(&format!("Ошибка: {e}"), None),
+            }
+        });
+    }
+
+    // ---------------- настройки ----------------
+
+    fn apply_style(&self) {
+        let cfg = self.cfg.borrow();
+        self.css.load_from_string(&style::css(&cfg));
+        self.help_btn.set_visible(cfg.show_hints);
+    }
+
+    fn apply_wallpaper(&self) {
+        let path = self.cfg.borrow().wallpaper.clone();
+        if path.is_empty() || !std::path::Path::new(&path).exists() {
+            self.wall.set_paintable(gdk::Paintable::NONE);
+            self.wall.set_visible(false);
+        } else {
+            self.wall.set_file(Some(&gio::File::for_path(&path)));
+            self.wall.set_visible(true);
+        }
+    }
+
+    /// Сохранить настройки чуть позже (ползунки шлют много изменений).
+    fn save_cfg_later(self: &Rc<Self>) {
+        if self.save_pending.replace(true) {
+            return;
+        }
+        let ui = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            ui.save_pending.set(false);
+            ui.cfg.borrow().save();
+        });
+    }
+
+    /// Миниатюры зависят от размеров — сбросить кэш и перестроить список.
+    fn rebuild_list(self: &Rc<Self>) {
+        self.textures.borrow_mut().clear();
+        self.refresh();
+    }
+}
+
+/// Картинку — во временный файл ~/.cache/copyboard/clip-<id>.png.
+fn save_png(id: i64, png: &[u8]) -> Result<String> {
+    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("copyboard");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("clip-{id}.png"));
+    std::fs::write(&path, png)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Свои значки (тема значков пользователя может их не содержать, а GTK4 не ищет в Adwaita).
+/// Пишутся в ~/.cache/copyboard/icons и подключаются как «бестемные».
+const ICONS: [(&str, &[u8]); 3] = [
+    ("cb-pin-symbolic.svg", include_bytes!("../../icons/cb-pin-symbolic.svg")),
+    ("cb-edit-symbolic.svg", include_bytes!("../../icons/cb-edit-symbolic.svg")),
+    ("cb-undo-symbolic.svg", include_bytes!("../../icons/cb-undo-symbolic.svg")),
+];
+
+fn install_icons(display: &gdk::Display) {
+    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("copyboard").join("icons");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for (name, data) in ICONS {
+        let path = dir.join(name);
+        if std::fs::read(&path).ok().as_deref() != Some(data) {
+            let _ = std::fs::write(&path, data);
+        }
+    }
+    gtk4::IconTheme::for_display(display).add_search_path(&dir);
+}
