@@ -1,0 +1,453 @@
+//! Страница «Настройки»: всё применяется сразу и сохраняется в ~/.config/copyboard/config.json.
+
+use super::Ui;
+use crate::config::{Config, Position};
+use gtk4::prelude::*;
+use gtk4::{gdk, gio, pango};
+use std::rc::Rc;
+
+/// Что перестроить после правки.
+#[derive(Clone, Copy)]
+enum Apply {
+    Style,
+    Wallpaper,
+    List,
+    Nothing,
+}
+
+fn changed(ui: &Rc<Ui>, what: Apply) {
+    match what {
+        Apply::Style => ui.apply_style(),
+        Apply::Wallpaper => {
+            ui.apply_style();
+            ui.apply_wallpaper();
+        }
+        Apply::List => {
+            ui.apply_style();
+            ui.rebuild_list();
+        }
+        Apply::Nothing => {}
+    }
+    ui.save_cfg_later();
+}
+
+fn row(title: &str, hint: Option<&str>, widget: &impl IsA<gtk4::Widget>) -> gtk4::Box {
+    let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    b.add_css_class("settings-row");
+    let text = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+    text.set_hexpand(true);
+    text.set_valign(gtk4::Align::Center);
+    let l = gtk4::Label::new(Some(title));
+    l.set_xalign(0.0);
+    l.set_wrap(true);
+    text.append(&l);
+    // пояснение — во всплывающей подсказке при наведении
+    if let Some(h) = hint {
+        b.set_tooltip_text(Some(h));
+        let i = gtk4::Label::new(Some("ⓘ"));
+        i.add_css_class("info");
+        let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        text.remove(&l);
+        line.append(&l);
+        line.append(&i);
+        text.append(&line);
+    }
+    b.append(&text);
+    widget.set_valign(gtk4::Align::Center);
+    b.append(widget);
+    b
+}
+
+fn section(title: &str) -> gtk4::Label {
+    let l = gtk4::Label::new(Some(title));
+    l.set_xalign(0.0);
+    l.add_css_class("section");
+    l
+}
+
+fn scale(
+    ui: &Rc<Ui>,
+    min: f64,
+    max: f64,
+    step: f64,
+    digits: i32,
+    get: fn(&Config) -> f64,
+    set: fn(&mut Config, f64),
+    what: Apply,
+) -> gtk4::Scale {
+    let s = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, min, max, step);
+    s.set_value(get(&ui.cfg.borrow()));
+    s.set_digits(digits);
+    s.set_draw_value(true);
+    s.set_value_pos(gtk4::PositionType::Left);
+    s.set_size_request(220, -1);
+    let ui = ui.clone();
+    s.connect_value_changed(move |s| {
+        set(&mut ui.cfg.borrow_mut(), s.value());
+        changed(&ui, what);
+    });
+    s
+}
+
+fn spin(
+    ui: &Rc<Ui>,
+    min: f64,
+    max: f64,
+    step: f64,
+    get: fn(&Config) -> f64,
+    set: fn(&mut Config, f64),
+    what: Apply,
+) -> gtk4::SpinButton {
+    let s = gtk4::SpinButton::with_range(min, max, step);
+    s.set_value(get(&ui.cfg.borrow()));
+    let ui = ui.clone();
+    s.connect_value_changed(move |s| {
+        set(&mut ui.cfg.borrow_mut(), s.value());
+        changed(&ui, what);
+    });
+    s
+}
+
+fn switch(ui: &Rc<Ui>, get: fn(&Config) -> bool, set: fn(&mut Config, bool), what: Apply) -> gtk4::Switch {
+    let s = gtk4::Switch::new();
+    s.set_active(get(&ui.cfg.borrow()));
+    let ui = ui.clone();
+    s.connect_active_notify(move |s| {
+        set(&mut ui.cfg.borrow_mut(), s.is_active());
+        changed(&ui, what);
+    });
+    s
+}
+
+fn color(ui: &Rc<Ui>, get: fn(&Config) -> String, set: fn(&mut Config, String)) -> gtk4::ColorDialogButton {
+    let dialog = gtk4::ColorDialog::new();
+    dialog.set_with_alpha(false);
+    let b = gtk4::ColorDialogButton::new(Some(dialog));
+    if let Ok(c) = gdk::RGBA::parse(get(&ui.cfg.borrow())) {
+        b.set_rgba(&c);
+    }
+    let ui = ui.clone();
+    b.connect_rgba_notify(move |b| {
+        let c = b.rgba();
+        let hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            (c.red() * 255.0).round() as u8,
+            (c.green() * 255.0).round() as u8,
+            (c.blue() * 255.0).round() as u8
+        );
+        set(&mut ui.cfg.borrow_mut(), hex);
+        changed(&ui, Apply::Style);
+    });
+    b
+}
+
+fn entry(ui: &Rc<Ui>, get: fn(&Config) -> String, set: fn(&mut Config, String), what: Apply) -> gtk4::Entry {
+    let e = gtk4::Entry::new();
+    e.set_text(&get(&ui.cfg.borrow()));
+    e.set_width_chars(22);
+    let ui = ui.clone();
+    e.connect_changed(move |e| {
+        set(&mut ui.cfg.borrow_mut(), e.text().to_string());
+        changed(&ui, what);
+    });
+    e
+}
+
+fn list_from(s: &str) -> Vec<String> {
+    s.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
+    let page = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+
+    let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let back = gtk4::Button::from_icon_name("go-previous-symbolic");
+    back.set_tooltip_text(Some("Назад (Esc)"));
+    let u = ui.clone();
+    back.connect_clicked(move |_| u.stack.set_visible_child_name("list"));
+    head.append(&back);
+    let title = gtk4::Label::new(Some("Настройки"));
+    title.add_css_class("title");
+    title.set_hexpand(true);
+    title.set_xalign(0.0);
+    head.append(&title);
+    let reset = gtk4::Button::with_label("Сбросить");
+    reset.set_tooltip_text(Some("Вернуть все настройки по умолчанию"));
+    head.append(&reset);
+    page.append(&head);
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    body.set_margin_end(10);
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .child(&body)
+        .build();
+    page.append(&scroll);
+
+    // --- обои ---
+    body.append(&section("Обои и прозрачность"));
+    let wall_name = gtk4::Label::new(None);
+    wall_name.set_ellipsize(pango::EllipsizeMode::Middle);
+    wall_name.set_max_width_chars(18);
+    wall_name.add_css_class("meta");
+    let show_name = {
+        let wall_name = wall_name.clone();
+        move |p: &str| {
+            let name = std::path::Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "нет".into());
+            wall_name.set_text(&name);
+            wall_name.set_tooltip_text(Some(p));
+        }
+    };
+    show_name(&ui.cfg.borrow().wallpaper);
+    let pick = gtk4::Button::with_label("Выбрать…");
+    let clear = gtk4::Button::from_icon_name("window-close-symbolic");
+    clear.set_tooltip_text(Some("Убрать обои"));
+    let wall_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    wall_box.append(&wall_name);
+    wall_box.append(&pick);
+    wall_box.append(&clear);
+    {
+        let ui = ui.clone();
+        let show_name = show_name.clone();
+        pick.connect_clicked(move |_| {
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Картинки"));
+            filter.add_mime_type("image/*");
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+            let dialog = gtk4::FileDialog::builder()
+                .title("Обои для окна")
+                .filters(&filters)
+                .default_filter(&filter)
+                .build();
+            ui.dialog_open.set(true);
+            let ui2 = ui.clone();
+            let show_name = show_name.clone();
+            dialog.open(Some(&ui.win), gio::Cancellable::NONE, move |res| {
+                ui2.dialog_open.set(false);
+                if let Ok(f) = res
+                    && let Some(p) = f.path()
+                {
+                    let p = p.to_string_lossy().into_owned();
+                    show_name(&p);
+                    ui2.cfg.borrow_mut().wallpaper = p;
+                    changed(&ui2, Apply::Wallpaper);
+                }
+            });
+        });
+    }
+    {
+        let ui = ui.clone();
+        clear.connect_clicked(move |_| {
+            ui.cfg.borrow_mut().wallpaper.clear();
+            show_name("");
+            changed(&ui, Apply::Wallpaper);
+        });
+    }
+    body.append(&row("Обои окна", Some("Картинка под списком; размытие и затемнение — ниже"), &wall_box));
+    body.append(&row(
+        "Размытие обоев",
+        None,
+        &scale(ui, 0.0, 40.0, 1.0, 0, |c| c.wallpaper_blur, |c, v| c.wallpaper_blur = v, Apply::Style),
+    ));
+    body.append(&row(
+        "Затемнение",
+        Some("Поверх обоев, чтобы текст читался"),
+        &scale(ui, 0.0, 0.95, 0.05, 2, |c| c.dim, |c, v| c.dim = v, Apply::Style),
+    ));
+    body.append(&row(
+        "Непрозрачность окна",
+        Some("Меньше — сквозь окно виден рабочий стол (размытие даёт picom)"),
+        &scale(ui, 0.0, 1.0, 0.02, 2, |c| c.opacity, |c, v| c.opacity = v, Apply::Style),
+    ));
+    body.append(&row(
+        "Непрозрачность карточек",
+        None,
+        &scale(ui, 0.0, 1.0, 0.02, 2, |c| c.card_opacity, |c, v| c.card_opacity = v, Apply::Style),
+    ));
+
+    // --- текст и цвета ---
+    body.append(&section("Текст и цвета"));
+    let font_btn = gtk4::FontDialogButton::new(Some(gtk4::FontDialog::new()));
+    font_btn.set_level(gtk4::FontLevel::Family);
+    font_btn.set_use_font(true);
+    {
+        let fam = ui.cfg.borrow().font_family.clone();
+        let fam = if fam.is_empty() { "Sans".to_string() } else { fam };
+        font_btn.set_font_desc(&pango::FontDescription::from_string(&fam));
+        let ui = ui.clone();
+        font_btn.connect_font_desc_notify(move |b| {
+            if let Some(fd) = b.font_desc()
+                && let Some(f) = fd.family()
+            {
+                ui.cfg.borrow_mut().font_family = f.to_string();
+                changed(&ui, Apply::Style);
+            }
+        });
+    }
+    let font_reset = gtk4::Button::from_icon_name("cb-undo-symbolic");
+    font_reset.set_tooltip_text(Some("Системный шрифт"));
+    {
+        let ui = ui.clone();
+        let font_btn = font_btn.clone();
+        font_reset.connect_clicked(move |_| {
+            font_btn.set_font_desc(&pango::FontDescription::from_string("Sans"));
+            ui.cfg.borrow_mut().font_family.clear();
+            changed(&ui, Apply::Style);
+        });
+    }
+    let font_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    font_box.append(&font_btn);
+    font_box.append(&font_reset);
+    body.append(&row("Шрифт", None, &font_box));
+    body.append(&row(
+        "Размер текста, pt",
+        None,
+        &spin(ui, 6.0, 30.0, 0.5, |c| c.font_size, |c, v| c.font_size = v, Apply::Style),
+    ));
+    body.append(&row(
+        "Моноширинный текст записей",
+        Some("Удобно для кода"),
+        &switch(ui, |c| c.mono_items, |c, v| c.mono_items = v, Apply::List),
+    ));
+    body.append(&row("Акцент", None, &color(ui, |c| c.accent.clone(), |c, v| c.accent = v)));
+    body.append(&row("Цвет текста", None, &color(ui, |c| c.text_color.clone(), |c, v| c.text_color = v)));
+    body.append(&row("Фон окна", None, &color(ui, |c| c.bg_color.clone(), |c, v| c.bg_color = v)));
+    body.append(&row("Фон карточек", None, &color(ui, |c| c.card_color.clone(), |c, v| c.card_color = v)));
+    body.append(&row(
+        "Скругление углов",
+        None,
+        &scale(ui, 0.0, 30.0, 1.0, 0, |c| c.radius, |c, v| c.radius = v, Apply::Style),
+    ));
+
+    // --- окно и список ---
+    body.append(&section("Окно и список"));
+    body.append(&row(
+        "Ширина окна",
+        Some("Применяется при следующем открытии"),
+        &spin(ui, 320.0, 2400.0, 10.0, |c| c.width as f64, |c, v| c.width = v as i32, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Высота окна",
+        None,
+        &spin(ui, 300.0, 1700.0, 10.0, |c| c.height as f64, |c, v| c.height = v as i32, Apply::Nothing),
+    ));
+    let pos_names: Vec<&str> = Position::ALL.iter().map(|p| p.label()).collect();
+    let pos = gtk4::DropDown::from_strings(&pos_names);
+    pos.set_selected(Position::ALL.iter().position(|p| *p == ui.cfg.borrow().position).unwrap_or(0) as u32);
+    {
+        let ui = ui.clone();
+        pos.connect_selected_notify(move |d| {
+            ui.cfg.borrow_mut().position = Position::ALL[d.selected() as usize % Position::ALL.len()];
+            changed(&ui, Apply::Nothing);
+        });
+    }
+    body.append(&row("Где открывать", None, &pos));
+    body.append(&row(
+        "Строк текста в карточке",
+        None,
+        &spin(ui, 1.0, 30.0, 1.0, |c| c.preview_lines as f64, |c, v| c.preview_lines = v as i32, Apply::List),
+    ));
+    body.append(&row(
+        "Высота миниатюр, px",
+        None,
+        &spin(ui, 40.0, 600.0, 10.0, |c| c.thumb_height as f64, |c, v| c.thumb_height = v as i32, Apply::List),
+    ));
+    body.append(&row(
+        "Подписи под записями",
+        Some("Когда, откуда, размер"),
+        &switch(ui, |c| c.show_meta, |c, v| c.show_meta = v, Apply::List),
+    ));
+    body.append(&row(
+        "Кнопка «?» со списком клавиш",
+        Some("Открывается при наведении на «?» в шапке"),
+        &switch(ui, |c| c.show_hints, |c, v| c.show_hints = v, Apply::Style),
+    ));
+    body.append(&row(
+        "Закреплённые сверху",
+        None,
+        &switch(ui, |c| c.pinned_on_top, |c, v| c.pinned_on_top = v, Apply::List),
+    ));
+
+    // --- поведение ---
+    body.append(&section("Поведение"));
+    body.append(&row(
+        "Вставлять сразу",
+        Some("После выбора нажать Ctrl+V в прежнем окне (в терминалах — Ctrl+Shift+V)"),
+        &switch(ui, |c| c.auto_paste, |c, v| c.auto_paste = v, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Прятать при потере фокуса",
+        Some("В bspwm фокус уходит вслед за мышью: если включить, окно пропадёт, как только курсор уйдёт с него"),
+        &switch(ui, |c| c.hide_on_focus_out, |c, v| c.hide_on_focus_out = v, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Поднимать вставленное наверх",
+        None,
+        &switch(ui, |c| c.move_used_to_top, |c, v| c.move_used_to_top = v, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Размер истории",
+        Some("Закреплённые не считаются и не удаляются"),
+        &spin(ui, 10.0, 10000.0, 10.0, |c| c.max_items as f64, |c, v| c.max_items = v as usize, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Запоминать картинки",
+        None,
+        &switch(ui, |c| c.store_images, |c, v| c.store_images = v, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Картинки не больше, МБ",
+        None,
+        &spin(ui, 1.0, 500.0, 1.0, |c| c.max_image_mb, |c, v| c.max_image_mb = v, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Разделитель при объединении",
+        Some("\\n — новая строка, \\t — табуляция"),
+        &entry(ui, |c| c.join_separator.clone(), |c, v| c.join_separator = v, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Терминалы",
+        Some("Классы окон через запятую: вставка через Ctrl+Shift+V"),
+        &entry(ui, |c| c.terminal_classes.join(", "), |c, v| c.terminal_classes = list_from(&v), Apply::Nothing),
+    ));
+    body.append(&row(
+        "Не запоминать из программ",
+        Some("Классы окон через запятую (менеджеры паролей и т.п.)"),
+        &entry(ui, |c| c.ignore_classes.join(", "), |c, v| c.ignore_classes = list_from(&v), Apply::Nothing),
+    ));
+    let paths = gtk4::Label::new(Some(&format!(
+        "Настройки: {}\nИстория: {}",
+        Config::path().display(),
+        crate::store::Store::path().display()
+    )));
+    paths.set_xalign(0.0);
+    paths.set_wrap(true);
+    paths.set_selectable(true);
+    paths.add_css_class("meta");
+    paths.set_margin_top(12);
+    body.append(&paths);
+
+    {
+        let ui = ui.clone();
+        reset.connect_clicked(move |_| {
+            *ui.cfg.borrow_mut() = Config::default();
+            ui.cfg.borrow().save();
+            ui.apply_wallpaper();
+            ui.apply_style();
+            ui.rebuild_list();
+            // перестроить страницу с новыми значениями
+            if let Some(old) = ui.stack.child_by_name("settings") {
+                ui.stack.remove(&old);
+            }
+            let fresh = build(&ui);
+            ui.stack.add_named(&fresh, Some("settings"));
+            ui.stack.set_visible_child_name("settings");
+        });
+    }
+    page.upcast()
+}

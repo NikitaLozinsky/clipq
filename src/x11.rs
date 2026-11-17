@@ -1,0 +1,163 @@
+//! Прямые запросы к X11: активное окно, его класс, курсор, нажатие Ctrl+V через XTest.
+
+use anyhow::{Context, Result};
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, KeyButMask,
+};
+use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+pub struct X {
+    conn: RustConnection,
+    root: u32,
+}
+
+const KEY_PRESS: u8 = 2;
+const KEY_RELEASE: u8 = 3;
+
+impl X {
+    pub fn connect() -> Result<Self> {
+        let (conn, screen) = x11rb::connect(None).context("нет соединения с X")?;
+        let root = conn.setup().roots[screen].root;
+        Ok(Self { conn, root })
+    }
+
+    fn atom(&self, name: &str) -> Result<u32> {
+        Ok(self.conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
+    }
+
+    pub fn active_window(&self) -> Option<u32> {
+        let atom = self.atom("_NET_ACTIVE_WINDOW").ok()?;
+        let r = self
+            .conn
+            .get_property(false, self.root, atom, AtomEnum::WINDOW, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        r.value32().and_then(|mut v| v.next()).filter(|&w| w != 0)
+    }
+
+    /// Класс окна (вторая строка WM_CLASS), например «firefox», «Alacritty».
+    pub fn wm_class(&self, win: u32) -> String {
+        let Ok(cookie) =
+            self.conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+        else {
+            return String::new();
+        };
+        let Ok(r) = cookie.reply() else { return String::new() };
+        let parts: Vec<&[u8]> = r.value.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+        parts
+            .get(1)
+            .or(parts.first())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn active_class(&self) -> String {
+        self.active_window().map(|w| self.wm_class(w)).unwrap_or_default()
+    }
+
+    /// Положение курсора на экране.
+    pub fn pointer(&self) -> Option<(i32, i32)> {
+        let r = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        Some((r.root_x as i32, r.root_y as i32))
+    }
+
+    /// Попросить оконный менеджер отдать фокус окну (EWMH _NET_ACTIVE_WINDOW).
+    pub fn activate(&self, win: u32) -> Result<()> {
+        let atom = self.atom("_NET_ACTIVE_WINDOW")?;
+        let ev = ClientMessageEvent::new(32, win, atom, [2u32, 0, 0, 0, 0]);
+        self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        )?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    fn keycode(&self, keysym: u32, fallback: u8) -> u8 {
+        let setup = self.conn.setup();
+        let (min, max) = (setup.min_keycode, setup.max_keycode);
+        let Ok(Ok(map)) = self
+            .conn
+            .get_keyboard_mapping(min, max - min + 1)
+            .map(|c| c.reply())
+        else {
+            return fallback;
+        };
+        let per = map.keysyms_per_keycode as usize;
+        if per == 0 {
+            return fallback;
+        }
+        // сначала первая колонка (латинская раскладка), потом любые
+        for col in 0..per {
+            for (i, chunk) in map.keysyms.chunks(per).enumerate() {
+                if chunk.get(col) == Some(&keysym) {
+                    return min + i as u8;
+                }
+            }
+        }
+        fallback
+    }
+
+    fn modifiers_held(&self) -> bool {
+        let Ok(Ok(r)) = self.conn.query_pointer(self.root).map(|c| c.reply()) else {
+            return false;
+        };
+        let m = u16::from(r.mask);
+        let held = KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
+        m & u16::from(held) != 0
+    }
+
+    /// Нажать Ctrl+V (или Ctrl+Shift+V для терминалов) в окне с фокусом.
+    pub fn send_paste(&self, shift: bool) -> Result<()> {
+        // ждём, пока пользователь отпустит Super/Shift/Ctrl (до 1 с)
+        let start = Instant::now();
+        while self.modifiers_held() && start.elapsed() < Duration::from_millis(1000) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let ctrl = self.keycode(0xffe3, 37); // Control_L
+        let shft = self.keycode(0xffe1, 50); // Shift_L
+        let v = self.keycode(0x0076, 55); // v
+        let mut keys = vec![ctrl];
+        if shift {
+            keys.push(shft);
+        }
+        for &k in &keys {
+            self.conn.xtest_fake_input(KEY_PRESS, k, 0, self.root, 0, 0, 0)?;
+        }
+        self.conn.xtest_fake_input(KEY_PRESS, v, 0, self.root, 0, 0, 0)?;
+        self.conn.xtest_fake_input(KEY_RELEASE, v, 0, self.root, 0, 0, 0)?;
+        for &k in keys.iter().rev() {
+            self.conn.xtest_fake_input(KEY_RELEASE, k, 0, self.root, 0, 0, 0)?;
+        }
+        self.conn.flush()?;
+        self.conn.sync()?;
+        Ok(())
+    }
+}
+
+/// Вернуть фокус окну `target` и вставить. Выполняется в отдельном потоке.
+pub fn paste_into(target: Option<u32>, terminal: bool) {
+    std::thread::spawn(move || {
+        let Ok(x) = X::connect() else { return };
+        // окно copyboard успевает скрыться, фокус возвращается
+        std::thread::sleep(Duration::from_millis(60));
+        if let Some(w) = target {
+            if x.active_window() != Some(w) {
+                let _ = x.activate(w);
+            }
+            let start = Instant::now();
+            while x.active_window() != Some(w) && start.elapsed() < Duration::from_millis(400) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        let _ = x.send_paste(terminal);
+    });
+}
