@@ -161,3 +161,55 @@ pub fn paste_into(target: Option<u32>, terminal: bool) {
         let _ = x.send_paste(terminal);
     });
 }
+
+/// Окно под курсором в момент клика: его WM_CLASS и PID (пустые, если не заданы).
+#[derive(Debug, Clone)]
+pub struct Click {
+    pub class: String,
+    pub pid: Option<u32>,
+}
+
+/// Следить за нажатиями мыши во всём сеансе (XInput2 raw events — без захвата мыши,
+/// другие программы получают клики как обычно). Каждое нажатие — в канал.
+pub fn watch_clicks(tx: async_channel::Sender<Click>) {
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xinput::{self, ConnectionExt as _};
+    std::thread::spawn(move || {
+        let Ok(x) = X::connect() else { return };
+        if x.conn.xinput_xi_query_version(2, 0).ok().and_then(|c| c.reply().ok()).is_none() {
+            eprintln!("copyboard: нет XInput2 — «прятать при клике мимо» не работает");
+            return;
+        }
+        let mask = xinput::EventMask {
+            deviceid: 1, // все основные устройства
+            mask: vec![xinput::XIEventMask::RAW_BUTTON_PRESS],
+        };
+        if x.conn.xinput_xi_select_events(x.root, &[mask]).is_err() || x.conn.flush().is_err() {
+            return;
+        }
+        let pid_atom = x.atom("_NET_WM_PID").unwrap_or(0);
+        while let Ok(ev) = x.conn.wait_for_event() {
+            let Event::XinputRawButtonPress(e) = ev else { continue };
+            // 1–3 — кнопки; 4–7 — колесо, его не считаем
+            if !(1..=3).contains(&e.detail) {
+                continue;
+            }
+            let Ok(Ok(p)) = x.conn.query_pointer(x.root).map(|c| c.reply()) else { continue };
+            let win = p.child;
+            let (class, pid) = if win == 0 {
+                (String::new(), None)
+            } else {
+                let pid = x
+                    .conn
+                    .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| r.value32().and_then(|mut v| v.next()));
+                (x.wm_class(win), pid)
+            };
+            if tx.send_blocking(Click { class, pid }).is_err() {
+                return;
+            }
+        }
+    });
+}
