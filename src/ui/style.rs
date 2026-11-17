@@ -149,6 +149,15 @@ window.copyboard row.card {{
   border: 1px solid {edge_soft}; outline: none;
   transition: background-color 140ms, box-shadow 140ms, border-color 140ms;
 }}
+/* удаление: уезжает вправо, затем схлопывается */
+window.copyboard row.card.leaving {{
+  opacity: 0; transform: translateX(280px);
+  transition: opacity 190ms ease-in, transform 190ms ease-in;
+}}
+window.copyboard row.card.collapsing {{
+  margin-top: 0; margin-bottom: 0; padding-top: 0; padding-bottom: 0; border-width: 0;
+  transition: margin 170ms ease-out, padding 170ms ease-out;
+}}
 window.copyboard row.card:hover {{ background-color: {card_hover}; border-color: {edge}; }}
 window.copyboard row.card:selected {{
   background-color: {card_hover}; border-color: {accent_soft};
