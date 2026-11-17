@@ -363,6 +363,11 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
         &switch(ui, |c| c.show_meta, |c, v| c.show_meta = v, Apply::List),
     ));
     body.append(&row(
+        "Анимации",
+        Some("Удалённые записи уезжают вправо и схлопываются"),
+        &switch(ui, |c| c.animations, |c, v| c.animations = v, Apply::Nothing),
+    ));
+    body.append(&row(
         "Кнопка «?» со списком клавиш",
         Some("Открывается при наведении на «?» в шапке"),
         &switch(ui, |c| c.show_hints, |c, v| c.show_hints = v, Apply::Style),
@@ -419,6 +424,16 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
         "Языки распознавания текста",
         Some("Для Alt+V на картинке, коды Tesseract через «+»: rus+eng, deu, ukr…"),
         &entry(ui, |c| c.ocr_langs.clone(), |c, v| c.ocr_langs = v, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Картинки в терминал через Ctrl+V",
+        Some("Claude Code, Codex и другие консольные агенты прикрепляют картинку из буфера по Ctrl+V; Ctrl+Shift+V терминала умеет только текст"),
+        &switch(ui, |c| c.terminal_image_ctrl_v, |c, v| c.terminal_image_ctrl_v = v, Apply::Nothing),
+    ));
+    body.append(&row(
+        "Файлы в терминал — путями в кавычках",
+        Some("Через пробел, пути с пробелами и спецсимволами — в кавычках, как при перетаскивании файла в терминал"),
+        &switch(ui, |c| c.terminal_quote_paths, |c, v| c.terminal_quote_paths = v, Apply::Nothing),
     ));
     body.append(&row(
         "Терминалы",

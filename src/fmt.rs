@@ -356,6 +356,16 @@ pub fn replace(text: &str, find: &str, with: &str, regex: bool, case: bool) -> R
 }
 
 /// «12 КБ», «3,4 МБ».
+/// Путь для шелла: как есть, если в нём только безопасные символы, иначе в одинарных кавычках.
+pub fn shell_quote(p: &str) -> String {
+    let safe = |c: char| c.is_alphanumeric() || "/._-+=:,@%~".contains(c);
+    if !p.is_empty() && p.chars().all(safe) {
+        p.to_string()
+    } else {
+        format!("'{}'", p.replace('\'', "'\\''"))
+    }
+}
+
 pub fn human_size(n: i64) -> String {
     let n = n as f64;
     if n < 1024.0 {
@@ -381,6 +391,13 @@ pub fn plural<'a>(n: i64, one: &'a str, few: &'a str, many: &'a str) -> &'a str 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_quote() {
+        assert_eq!(super::shell_quote("/home/a/b.png"), "/home/a/b.png");
+        assert_eq!(super::shell_quote("/home/a/my file.png"), "'/home/a/my file.png'");
+        assert_eq!(super::shell_quote("/x/it's"), "'/x/it'\\''s'");
+    }
+
     use super::*;
 
     #[test]

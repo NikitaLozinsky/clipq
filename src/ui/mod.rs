@@ -91,6 +91,8 @@ pub struct Ui {
     was_active: Cell<bool>,
     dialog_open: Cell<bool>,
     capture_gen: Cell<u64>,
+    /// Запись, которую copyboard сейчас держит в буфере (правка обновляет и буфер).
+    in_clipboard: Cell<Option<i64>>,
     save_pending: Cell<bool>,
 }
 
@@ -151,6 +153,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+H", "найти и заменить"),
     ("← →, Ctrl+Tab", "вкладки: все / текст / картинки / файлы / ★"),
     ("Alt+V", "вставить текст с картинки (распознать)"),
+    ("Ctrl+Alt+V", "текст с картинки — в буфер и открыть правку"),
     ("Ctrl+,", "настройки"),
     ("Esc", "снять выделение → очистить поиск → закрыть"),
 ];
@@ -496,6 +499,7 @@ impl Ui {
             was_active: Cell::new(false),
             dialog_open: Cell::new(false),
             capture_gen: Cell::new(0),
+            in_clipboard: Cell::new(None),
             save_pending: Cell::new(false),
         });
 
@@ -554,7 +558,7 @@ impl Ui {
                     if self.dirty.get() {
                         self.refresh();
                     }
-                    self.ocr_item(id, false);
+                    self.ocr_item(id, Ocr::Copy);
                 }
             }
             "copy" => {
@@ -893,8 +897,12 @@ impl Ui {
         add(
             "ocr",
             Box::new(move |t| {
-                if let Ok(id) = t.parse() {
-                    ui.ocr_item(id, true);
+                let (id, mode) = match t.split_once(':') {
+                    Some((id, "edit")) => (id, Ocr::Edit),
+                    _ => (t.as_str(), Ocr::Paste),
+                };
+                if let Ok(id) = id.parse() {
+                    ui.ocr_item(id, mode);
                 }
             }),
         );
@@ -1026,7 +1034,7 @@ impl Ui {
             _ => {}
         }
         if alt && lower == Key::v {
-            self.ocr_selected();
+            self.ocr_selected(if ctrl { Ocr::Edit } else { Ocr::Paste });
             return stop;
         }
         if alt && let Some(d) = k.to_unicode().and_then(|c| c.to_digit(10)) {
@@ -1272,7 +1280,14 @@ impl Ui {
             side.append(&mark);
         }
         hbox.append(&side);
-        row.set_child(Some(&hbox));
+        // обёртка для анимации удаления (схлопывание по высоте)
+        let rev = gtk4::Revealer::builder()
+            .transition_type(gtk4::RevealerTransitionType::SlideUp)
+            .transition_duration(170)
+            .reveal_child(true)
+            .child(&hbox)
+            .build();
+        row.set_child(Some(&rev));
 
         // правая кнопка — меню записи
         let click = gtk4::GestureClick::builder().button(3).build();
@@ -1325,6 +1340,9 @@ impl Ui {
         if it.kind == Kind::Image {
             let mi = gio::MenuItem::new(Some("Текст с картинки (Alt+V)"), None);
             mi.set_action_and_target_value(Some("win.ocr"), Some(&it.id.to_string().to_variant()));
+            paste.append_item(&mi);
+            let mi = gio::MenuItem::new(Some("Текст с картинки — в буфер и править (Ctrl+Alt+V)"), None);
+            mi.set_action_and_target_value(Some("win.ocr"), Some(&format!("{}:edit", it.id).to_variant()));
             paste.append_item(&mi);
         }
         menu.append_section(Some("Вставить"), &paste);
@@ -1632,6 +1650,7 @@ impl Ui {
         if cb.is_local() {
             return;
         }
+        self.in_clipboard.set(None);
         let generation = self.capture_gen.get() + 1;
         self.capture_gen.set(generation);
         let mut source = self.x.as_ref().map(|x| x.active_class()).unwrap_or_default();
@@ -1691,7 +1710,26 @@ impl Ui {
     /// Положить запись в буфер в нужном формате и (если надо) вставить.
     fn paste_item(self: &Rc<Self>, id: i64, f: PasteFmt, paste: bool) {
         let Some(it) = self.item(id) else { return };
+        if !self.copy_item(&it, f, paste) {
+            return;
+        }
+        if self.cfg.borrow().move_used_to_top {
+            let _ = self.store.touch(id);
+            self.dirty.set(true);
+        }
+        self.finish(paste, it.kind);
+    }
+
+    /// Положить запись в буфер, окно не трогать. `paste` — сейчас будет вставка в прежнее окно.
+    fn copy_item(self: &Rc<Self>, it: &Item, f: PasteFmt, paste: bool) -> bool {
+        let id = it.id;
+        let to_terminal = paste && self.cfg.borrow().is_terminal(&self.prev_class.borrow());
         let provider = match it.kind {
+            // в терминал файлы — строкой путей, как при перетаскивании
+            Kind::Files if to_terminal && f == PasteFmt::Original && self.cfg.borrow().terminal_quote_paths => {
+                let paths: Vec<String> = it.text.lines().filter(|l| !l.is_empty()).map(fmt::shell_quote).collect();
+                Some(clip::provider_text(&paths.join(" "), None))
+            }
             Kind::Text => {
                 let out = fmt::text_for_paste(&it.text, it.html.as_deref(), f);
                 Some(clip::provider_text(&out.text, out.html.as_deref()))
@@ -1728,24 +1766,26 @@ impl Ui {
                 _ => None,
             },
         };
-        let Some(provider) = provider else { return };
+        let Some(provider) = provider else { return false };
         if !self.set_clipboard(&provider) {
             self.toast("Не удалось занять буфер обмена", None);
-            return;
+            return false;
         }
-        if self.cfg.borrow().move_used_to_top {
-            let _ = self.store.touch(id);
-            self.dirty.set(true);
-        }
-        self.finish(paste);
+        self.in_clipboard.set(Some(id));
+        true
     }
 
-    fn finish(&self, paste: bool) {
+    fn finish(&self, paste: bool, kind: Kind) {
         let target = self.prev_window.get();
-        let terminal = self.cfg.borrow().is_terminal(&self.prev_class.borrow());
+        let (terminal, image_ctrl_v, auto) = {
+            let c = self.cfg.borrow();
+            (c.is_terminal(&self.prev_class.borrow()), c.terminal_image_ctrl_v, c.auto_paste)
+        };
         self.hide();
-        if paste && self.cfg.borrow().auto_paste {
-            x11::paste_into(target, terminal);
+        if paste && auto {
+            // текст в терминал — Ctrl+Shift+V; картинку консольные агенты берут по Ctrl+V
+            let shift = terminal && !(kind == Kind::Image && image_ctrl_v);
+            x11::paste_into(target, shift);
         }
     }
 
@@ -1782,7 +1822,7 @@ impl Ui {
             clip::provider_text(&texts.join(&self.cfg.borrow().separator()), None)
         };
         if self.set_clipboard(&provider) {
-            self.finish(true);
+            self.finish(true, Kind::Text);
         }
     }
 
@@ -1806,20 +1846,20 @@ impl Ui {
     // ---------------- текст с картинок ----------------
 
     /// Alt+V: выделенная картинка, а если выделен не картинка — первая видимая картинка.
-    fn ocr_selected(self: &Rc<Self>) {
+    fn ocr_selected(self: &Rc<Self>, mode: Ocr) {
         let is_image = |id: i64| self.item(id).map(|i| i.kind == Kind::Image).unwrap_or(false);
         let id = self
             .selected_id()
             .filter(|&id| is_image(id))
             .or_else(|| self.visible_ids().into_iter().find(|&id| is_image(id)));
         match id {
-            Some(id) => self.ocr_item(id, true),
+            Some(id) => self.ocr_item(id, mode),
             None => self.toast("В списке нет картинок", None),
         }
     }
 
-    /// Распознать текст (в фоне), добавить его в историю и вставить/скопировать.
-    fn ocr_item(self: &Rc<Self>, id: i64, paste: bool) {
+    /// Распознать текст (в фоне), добавить его в историю и вставить / скопировать / открыть правку.
+    fn ocr_item(self: &Rc<Self>, id: i64, mode: Ocr) {
         let Some(it) = self.item(id) else { return };
         if it.kind != Kind::Image {
             self.toast("Это не картинка", None);
@@ -1837,8 +1877,18 @@ impl Ui {
                         Ok(new_id) => {
                             ui.refresh();
                             // окно успели закрыть — только в буфер, без нажатия Ctrl+V
-                            let paste = paste && ui.win.is_visible();
-                            ui.paste_item(new_id, PasteFmt::Original, paste);
+                            let visible = ui.win.is_visible();
+                            match mode {
+                                Ocr::Paste => ui.paste_item(new_id, PasteFmt::Original, visible),
+                                Ocr::Edit if visible => {
+                                    if let Some(it) = ui.item(new_id) {
+                                        ui.copy_item(&it, PasteFmt::Original, false);
+                                    }
+                                    ui.open_editor(new_id);
+                                    ui.toast("Текст в буфере. Ctrl+S — сохранить правку и в буфер", None);
+                                }
+                                _ => ui.paste_item(new_id, PasteFmt::Original, false),
+                            }
                         }
                         Err(e) => ui.toast(&format!("Ошибка: {e}"), None),
                     }
@@ -1857,14 +1907,18 @@ impl Ui {
             return;
         }
         let idx = self.list.selected_row().map(|r| r.index()).unwrap_or(0);
+        let leaving = self.rows_of(&ids);
         if let Ok(Some(batch)) = self.store.delete(&ids) {
             let n = ids.len() as i64;
-            self.refresh();
-            // выделить соседнюю запись
-            let rows = self.visible_rows();
-            if let Some(r) = rows.iter().find(|r| r.index() >= idx).or(rows.last()) {
-                self.list.select_row(Some(r));
-            }
+            let ui = self.clone();
+            self.animate_out(leaving, move || {
+                ui.refresh();
+                // выделить соседнюю запись
+                let rows = ui.visible_rows();
+                if let Some(r) = rows.iter().find(|r| r.index() >= idx).or(rows.last()) {
+                    ui.list.select_row(Some(r));
+                }
+            });
             let msg = if n == 1 {
                 "Запись удалена".to_string()
             } else {
@@ -1875,10 +1929,18 @@ impl Ui {
     }
 
     fn clear(self: &Rc<Self>, with_pinned: bool) {
+        let leaving: Vec<gtk4::ListBoxRow> = {
+            let items = self.items.borrow();
+            self.visible_rows()
+                .into_iter()
+                .filter(|r| items.get(r.index() as usize).is_some_and(|i| with_pinned || !i.pinned))
+                .collect()
+        };
         match self.store.clear(with_pinned) {
             Ok((Some(batch), n)) => {
                 self.checked.borrow_mut().clear();
-                self.refresh();
+                let ui = self.clone();
+                self.animate_out(leaving, move || ui.refresh());
                 let n = n as i64;
                 self.toast(
                     &format!("Очищено: {n} {}", fmt::plural(n, "запись", "записи", "записей")),
@@ -1888,6 +1950,59 @@ impl Ui {
             Ok((None, _)) => self.toast("Удалять нечего", None),
             Err(e) => self.toast(&format!("Ошибка: {e}"), None),
         }
+    }
+
+    /// Строки списка для записей `ids`.
+    fn rows_of(&self, ids: &[i64]) -> Vec<gtk4::ListBoxRow> {
+        let items = self.items.borrow();
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| ids.contains(&i.id))
+            .filter_map(|(n, _)| self.list.row_at_index(n as i32))
+            .collect()
+    }
+
+    /// Удаление: строки уезжают вправо (лесенкой сверху вниз), затем схлопываются; потом `done`.
+    fn animate_out(self: &Rc<Self>, rows: Vec<gtk4::ListBoxRow>, done: impl FnOnce() + 'static) {
+        if rows.is_empty() || !self.cfg.borrow().animations || !self.win.is_visible() {
+            done();
+            return;
+        }
+        const SLIDE: u64 = 190;
+        const COLLAPSE: u64 = 170;
+        const STEP: u64 = 28;
+        // видимые в окне — лесенкой, остальные сразу
+        let shown: Vec<_> = rows.into_iter().filter(|r| r.is_child_visible()).collect();
+        let mut on_screen = 0u64;
+        for r in &shown {
+            let delay = if self.row_on_screen(r) {
+                on_screen += 1;
+                (on_screen - 1).min(12) * STEP
+            } else {
+                0
+            };
+            r.set_can_target(false);
+            let r = r.clone();
+            glib::timeout_add_local_once(Duration::from_millis(delay), move || r.add_css_class("leaving"));
+        }
+        let slide_end = on_screen.saturating_sub(1).min(12) * STEP + SLIDE;
+        let rows2 = shown.clone();
+        glib::timeout_add_local_once(Duration::from_millis(slide_end), move || {
+            for r in &rows2 {
+                r.add_css_class("collapsing");
+                if let Some(rev) = r.child().and_downcast::<gtk4::Revealer>() {
+                    rev.set_reveal_child(false);
+                }
+            }
+        });
+        glib::timeout_add_local_once(Duration::from_millis(slide_end + COLLAPSE + 20), done);
+    }
+
+    fn row_on_screen(&self, r: &gtk4::ListBoxRow) -> bool {
+        let Some(b) = r.compute_bounds(&self.scroll) else { return false };
+        let h = self.scroll.height() as f32;
+        b.y() + b.height() > 0.0 && b.y() < h
     }
 
     fn do_undo(self: &Rc<Self>) {
@@ -1976,6 +2091,12 @@ impl Ui {
         if let Some(nid) = new_id {
             if paste {
                 self.paste_item(nid, PasteFmt::Original, true);
+            } else if !as_new && self.in_clipboard.get() == Some(nid) {
+                // правили то, что лежит в буфере — обновить и буфер
+                if let Some(it) = self.item(nid) {
+                    self.copy_item(&it, PasteFmt::Original, false);
+                }
+                self.toast("Сохранено и скопировано в буфер", None);
             } else {
                 self.toast(if as_new { "Сохранено как новая запись" } else { "Сохранено" }, None);
             }
@@ -2116,6 +2237,17 @@ fn save_png(id: i64, png: &[u8]) -> Result<String> {
     let path = dir.join(format!("clip-{id}.png"));
     std::fs::write(&path, png)?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Что сделать с распознанным текстом картинки.
+#[derive(Clone, Copy, PartialEq)]
+enum Ocr {
+    /// Alt+V — вставить в прежнее окно
+    Paste,
+    /// Ctrl+Alt+V — в буфер и открыть правку
+    Edit,
+    /// `copyboard ocr ID` — только в буфер
+    Copy,
 }
 
 /// Свои значки (тема значков пользователя может их не содержать, а GTK4 не ищет в Adwaita).

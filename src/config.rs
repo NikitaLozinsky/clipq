@@ -61,6 +61,8 @@ pub struct Config {
     pub thumb_height: i32,
     /// Строка «когда · откуда · размер» под записью.
     pub show_meta: bool,
+    /// Анимации (удаление записей уезжает вправо).
+    pub animations: bool,
     /// Подсказки по клавишам внизу окна.
     pub show_hints: bool,
 
@@ -83,6 +85,10 @@ pub struct Config {
     pub join_separator: String,
     /// Языки распознавания текста на картинках (Tesseract), через «+».
     pub ocr_langs: String,
+    /// Картинку в терминал вставлять через Ctrl+V: так её прикрепляют ИИ-агенты (Claude Code, Codex).
+    pub terminal_image_ctrl_v: bool,
+    /// Файлы в терминал — путями через пробел, в кавычках, где нужно.
+    pub terminal_quote_paths: bool,
     /// Классы окон-терминалов: в них вставка через Ctrl+Shift+V.
     pub terminal_classes: Vec<String>,
     /// Из этих программ буфер не запоминается (менеджеры паролей и т.п.).
@@ -112,6 +118,7 @@ impl Default for Config {
             preview_lines: 4,
             thumb_height: 150,
             show_meta: true,
+            animations: true,
             show_hints: true,
             max_items: 500,
             store_images: true,
@@ -124,6 +131,8 @@ impl Default for Config {
             move_used_to_top: true,
             join_separator: "\\n".into(),
             ocr_langs: "rus+eng".into(),
+            terminal_image_ctrl_v: true,
+            terminal_quote_paths: true,
             terminal_classes: [
                 "Alacritty", "ghostty", "com.mitchellh.ghostty", "kitty", "XTerm", "URxvt",
                 "st-256color", "org.wezfurlong.wezterm", "foot", "Gnome-terminal", "konsole",
