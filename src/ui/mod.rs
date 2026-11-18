@@ -1115,28 +1115,22 @@ impl Ui {
         let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
 
         let id = it.id;
-        // значок типа слева; у выделенной записи — галочка
+        // тип записи: тонкая цветная полоска слева + маленький значок в строке подписи
         let (icon, kind_class, tip) = match it.kind {
             Kind::Text if it.html.is_some() => ("text-x-generic-symbolic", "k-text", "Текст с оформлением"),
             Kind::Text => ("text-x-generic-symbolic", "k-text", "Текст"),
             Kind::Image => ("insert-image-symbolic", "k-image", "Картинка"),
             Kind::Files => ("folder-symbolic", "k-files", "Файлы"),
         };
+        row.add_css_class(kind_class);
+        let stripe = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        stripe.add_css_class("stripe");
+        stripe.set_tooltip_text(Some(tip));
+        hbox.append(&stripe);
         let chip_img = gtk4::Image::from_icon_name(icon);
-        let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        chip.add_css_class("chip");
-        chip.add_css_class(kind_class);
-        chip.set_valign(gtk4::Align::Start);
-        chip.set_tooltip_text(Some(&format!("{tip} · Ctrl+клик — выделить")));
-        chip.set_halign(gtk4::Align::Start);
-        chip_img.set_halign(gtk4::Align::Center);
-        chip_img.set_valign(gtk4::Align::Center);
-        chip_img.set_hexpand(false);
-        chip_img.set_vexpand(true);
-        chip.set_hexpand(false);
-        chip.append(&chip_img);
-        hbox.append(&chip);
-        self.chips.borrow_mut().push((chip_img, icon));
+        chip_img.add_css_class("kind-icon");
+        chip_img.set_tooltip_text(Some(&format!("{tip} · Ctrl+клик — выделить")));
+        self.chips.borrow_mut().push((chip_img.clone(), icon));
 
         let content = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         content.set_hexpand(true);
@@ -1174,7 +1168,7 @@ impl Ui {
                 };
             }
             Kind::Image => {
-                if let Some(tex) = self.texture(it, cfg.thumb_height, cfg.width - 130) {
+                if let Some(tex) = self.texture(it, cfg.thumb_height, cfg.width - 80) {
                     let pic = gtk4::Picture::for_paintable(&tex);
                     pic.set_can_shrink(false);
                     pic.set_halign(gtk4::Align::Start);
@@ -1224,14 +1218,18 @@ impl Ui {
         }
         if cfg.show_meta {
             let mut meta = vec![ago(it.created)];
-            if it.pinned {
-                meta.insert(0, "закреплено".into());
-            }
             if !it.source.is_empty() {
                 meta.push(it.source.clone());
             }
             meta.push(detail);
             let meta_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            meta_box.append(&chip_img);
+            if it.pinned {
+                let mark = gtk4::Image::from_icon_name("cb-pin-symbolic");
+                mark.add_css_class("pin-mark");
+                mark.set_tooltip_text(Some("Закреплено"));
+                meta_box.append(&mark);
+            }
             let ml = label(&meta.join(" · "), &["meta"]);
             ml.set_ellipsize(pango::EllipsizeMode::End);
             meta_box.append(&ml);
@@ -1239,10 +1237,12 @@ impl Ui {
         }
         hbox.append(&content);
 
-        let side = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        side.set_valign(gtk4::Align::Start);
+        // меню записи — пилюля поверх карточки (в правом верхнем углу), видна при наведении:
+        // место под неё не резервируется, текст занимает всю ширину
         let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         actions.add_css_class("actions");
+        actions.set_halign(gtk4::Align::End);
+        actions.set_valign(gtk4::Align::Start);
         let pin = icon_button(
             "cb-pin-symbolic",
             if it.pinned { "Открепить (Ctrl+P)" } else { "Закрепить (Ctrl+P)" },
@@ -1271,21 +1271,26 @@ impl Ui {
         del.set_action_name(Some("win.delete"));
         del.set_action_target_value(Some(&id.to_string().to_variant()));
         actions.append(&del);
-        side.append(&actions);
-        if it.pinned {
-            let mark = gtk4::Image::from_icon_name("cb-pin-symbolic");
-            mark.add_css_class("pin-mark");
-            mark.set_halign(gtk4::Align::End);
-            mark.set_tooltip_text(Some("Закреплено"));
-            side.append(&mark);
-        }
-        hbox.append(&side);
+        // пока открыто меню «Вставить как…», пилюля не гаснет
+        let row_w = row.downgrade();
+        formats.connect_active_notify(move |mb| {
+            if let Some(r) = row_w.upgrade() {
+                if mb.is_active() {
+                    r.add_css_class("menu-open");
+                } else {
+                    r.remove_css_class("menu-open");
+                }
+            }
+        });
+        let over = gtk4::Overlay::new();
+        over.set_child(Some(&hbox));
+        over.add_overlay(&actions);
         // обёртка для анимации удаления (схлопывание по высоте)
         let rev = gtk4::Revealer::builder()
             .transition_type(gtk4::RevealerTransitionType::SlideUp)
             .transition_duration(170)
             .reveal_child(true)
-            .child(&hbox)
+            .child(&over)
             .build();
         row.set_child(Some(&rev));
 

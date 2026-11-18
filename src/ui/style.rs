@@ -167,27 +167,34 @@ window.copyboard row.card:selected label {{ color: {text}; }}
 window.copyboard row.card.checked {{ background-color: {accent_sel}; border-color: {accent_soft}; }}
 window.copyboard row.card.checked:selected {{ border-color: {accent}; }}
 
-window.copyboard .chip {{
-  min-width: 2.2em; min-height: 2.2em; border-radius: {r_btn}px; margin-top: 1px;
-  transition: background-color 140ms;
+/* тип записи: полоска слева и значок в подписи */
+window.copyboard row.card .stripe {{
+  min-width: 3px; border-radius: 99px; margin: 2px 0 2px -4px;
+  transition: background-color 140ms, box-shadow 140ms;
 }}
-window.copyboard .chip.k-text {{ background-color: {lav_soft}; color: {lavender}; }}
-window.copyboard .chip.k-image {{ background-color: {peach_soft}; color: {peach}; }}
-window.copyboard .chip.k-files {{ background-color: {green_soft}; color: {green}; }}
-window.copyboard .chip image {{ color: inherit; }}
-window.copyboard row.checked .chip {{ background-color: {accent}; color: {on_accent}; }}
+window.copyboard row.card.k-text .stripe {{ background-color: {lav_stripe}; }}
+window.copyboard row.card.k-image .stripe {{ background-color: {peach_stripe}; }}
+window.copyboard row.card.k-files .stripe {{ background-color: {green_stripe}; }}
+window.copyboard row.card.checked .stripe {{ background-color: {accent}; box-shadow: 0 0 8px {accent_glow}; }}
+window.copyboard .kind-icon {{ -gtk-icon-size: 12px; opacity: 0.9; }}
+window.copyboard row.k-text .kind-icon {{ color: {lavender}; }}
+window.copyboard row.k-image .kind-icon {{ color: {peach}; }}
+window.copyboard row.k-files .kind-icon {{ color: {green}; }}
+window.copyboard row.checked .kind-icon {{ color: {accent}; opacity: 1; }}
+window.copyboard .pin-mark {{ color: {accent}; -gtk-icon-size: 12px; }}
 
+/* меню записи: пилюля поверх карточки, только при наведении */
 window.copyboard row.card .actions {{
   opacity: 0; transition: opacity 140ms;
-  background-color: {pill}; border-radius: 99px; padding: 1px 3px; border: 1px solid {edge};
+  background-color: {pill_solid}; border-radius: 99px; padding: 1px 3px; border: 1px solid {edge};
+  box-shadow: 0 2px 10px {shadow}, -16px 0 16px -2px {pill_solid};
 }}
-window.copyboard row.card:hover .actions, window.copyboard row.card:selected .actions {{ opacity: 1; }}
+window.copyboard row.card:hover .actions, window.copyboard row.card.menu-open .actions {{ opacity: 1; }}
 window.copyboard row.card .actions button {{
   background: transparent; min-height: 1.75em; min-width: 1.75em; padding: 0 3px; border-radius: 99px; color: {sub};
 }}
 window.copyboard row.card .actions button image {{ color: inherit; }}
 window.copyboard row.card .actions button:hover {{ background: {hover}; color: {text}; }}
-window.copyboard .pin-mark {{ color: {accent}; margin: 4px 6px 0 0; }}
 window.copyboard .thumb {{ border-radius: {r_btn}px; }}
 window.copyboard .placeholder {{ color: {faint}; font-size: 1.05em; padding: 48px 20px; }}
 
@@ -263,11 +270,11 @@ tooltip label {{ color: {text}; }}
         hover = rgba(text, 0.09),
         hover_soft = rgba(text, 0.04),
         lavender = LAVENDER,
-        lav_soft = rgba(LAVENDER, 0.14),
         peach = PEACH,
-        peach_soft = rgba(PEACH, 0.14),
         green = GREEN,
-        green_soft = rgba(GREEN, 0.14),
+        lav_stripe = rgba(LAVENDER, 0.75),
+        peach_stripe = rgba(PEACH, 0.75),
+        green_stripe = rgba(GREEN, 0.75),
         red = RED,
         red_soft = rgba(RED, 0.18),
         field = rgba(card, (co + 0.12).min(1.0)),
@@ -277,6 +284,7 @@ tooltip label {{ color: {text}; }}
         cardc = rgba(card, co * 0.75),
         card_hover = rgba(card, (co + 0.15).min(1.0)),
         pill = mix(bg, card, 0.3, 0.96),
+        pill_solid = mix(bg, card, 0.35, 1.0),
         shadow = "rgba(0,0,0,0.35)",
         pop = mix(bg, card, 0.15, 0.98),
     )
