@@ -26,6 +26,68 @@ impl Position {
     }
 }
 
+/// Как показывать тип записи (текст, картинка, файлы).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum KindStyle {
+    /// Цветная полоска слева и маленький значок в подписи.
+    #[default]
+    StripeIcon,
+    Stripe,
+    Icon,
+    /// Плитка со значком слева (крупно, занимает колонку).
+    Tile,
+    None,
+}
+
+impl KindStyle {
+    pub const ALL: [KindStyle; 5] =
+        [KindStyle::StripeIcon, KindStyle::Stripe, KindStyle::Icon, KindStyle::Tile, KindStyle::None];
+    pub fn label(self) -> &'static str {
+        match self {
+            KindStyle::StripeIcon => "Полоска и значок",
+            KindStyle::Stripe => "Только полоска",
+            KindStyle::Icon => "Только значок в подписи",
+            KindStyle::Tile => "Плитка слева",
+            KindStyle::None => "Не показывать",
+        }
+    }
+    pub fn stripe(self) -> bool {
+        matches!(self, KindStyle::StripeIcon | KindStyle::Stripe)
+    }
+    pub fn icon(self) -> bool {
+        matches!(self, KindStyle::StripeIcon | KindStyle::Icon)
+    }
+}
+
+/// Когда и где показывать кнопки записи.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActionsMode {
+    /// Поверх карточки, при наведении мыши.
+    #[default]
+    Hover,
+    /// Поверх карточки: при наведении и у выбранной записи.
+    Selected,
+    /// Поверх карточки, всегда.
+    Always,
+    /// Отдельной колонкой справа (место под кнопки занято всегда).
+    Side,
+}
+
+impl ActionsMode {
+    pub const ALL: [ActionsMode; 4] =
+        [ActionsMode::Hover, ActionsMode::Selected, ActionsMode::Always, ActionsMode::Side];
+    pub fn label(self) -> &'static str {
+        match self {
+            ActionsMode::Hover => "Поверх, при наведении",
+            ActionsMode::Selected => "Поверх, при наведении и у выбранной",
+            ActionsMode::Always => "Поверх, всегда",
+            ActionsMode::Side => "Колонкой справа",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -63,6 +125,21 @@ pub struct Config {
     pub show_meta: bool,
     /// Анимации (удаление записей уезжает вправо).
     pub animations: bool,
+    /// Как показывать тип записи.
+    pub kind_style: KindStyle,
+    /// Цвета типов: текст, картинки, файлы.
+    pub kind_text_color: String,
+    pub kind_image_color: String,
+    pub kind_files_color: String,
+    /// Кнопки записи: когда и где.
+    pub actions_mode: ActionsMode,
+    /// Значок «⋮» в углу карточки — подсказка, что при наведении появятся кнопки.
+    pub actions_hint: bool,
+    /// Какие кнопки показывать.
+    pub btn_pin: bool,
+    pub btn_edit: bool,
+    pub btn_paste: bool,
+    pub btn_delete: bool,
     /// Подсказки по клавишам внизу окна.
     pub show_hints: bool,
 
@@ -119,6 +196,17 @@ impl Default for Config {
             thumb_height: 150,
             show_meta: true,
             animations: true,
+            kind_style: KindStyle::StripeIcon,
+            // Catppuccin Mocha: lavender, peach, green
+            kind_text_color: "#b4befe".into(),
+            kind_image_color: "#fab387".into(),
+            kind_files_color: "#a6e3a1".into(),
+            actions_mode: ActionsMode::Hover,
+            actions_hint: true,
+            btn_pin: true,
+            btn_edit: true,
+            btn_paste: true,
+            btn_delete: true,
             show_hints: true,
             max_items: 500,
             store_images: true,
