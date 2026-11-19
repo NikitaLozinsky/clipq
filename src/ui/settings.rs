@@ -1,7 +1,7 @@
 //! Страница «Настройки»: всё применяется сразу и сохраняется в ~/.config/copyboard/config.json.
 
 use super::Ui;
-use crate::config::{ActionsMode, Config, KindStyle, Position};
+use crate::config::{ActionsMode, ColumnLayout, Config, IconPos, KindStyle, Place, Position};
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, pango};
 use std::rc::Rc;
@@ -151,6 +151,26 @@ fn entry(ui: &Rc<Ui>, get: fn(&Config) -> String, set: fn(&mut Config, String), 
         changed(&ui, what);
     });
     e
+}
+
+/// Выпадающий список из вариантов перечисления.
+fn choice<T: Copy + PartialEq + 'static>(
+    ui: &Rc<Ui>,
+    all: &'static [T],
+    label: fn(T) -> &'static str,
+    get: fn(&Config) -> T,
+    set: fn(&mut Config, T),
+    what: Apply,
+) -> gtk4::DropDown {
+    let names: Vec<&str> = all.iter().map(|v| label(*v)).collect();
+    let d = gtk4::DropDown::from_strings(&names);
+    d.set_selected(all.iter().position(|v| *v == get(&ui.cfg.borrow())).unwrap_or(0) as u32);
+    let ui = ui.clone();
+    d.connect_selected_notify(move |d| {
+        set(&mut ui.cfg.borrow_mut(), all[d.selected() as usize % all.len()]);
+        changed(&ui, what);
+    });
+    d
 }
 
 fn list_from(s: &str) -> Vec<String> {
@@ -378,82 +398,84 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
         &switch(ui, |c| c.pinned_on_top, |c, v| c.pinned_on_top = v, Apply::List),
     ));
 
-    // --- карточки ---
-    body.append(&section("Карточки"));
-    let kind_names: Vec<&str> = KindStyle::ALL.iter().map(|k| k.label()).collect();
-    let kind = gtk4::DropDown::from_strings(&kind_names);
-    kind.set_selected(KindStyle::ALL.iter().position(|k| *k == ui.cfg.borrow().kind_style).unwrap_or(0) as u32);
-    {
-        let ui = ui.clone();
-        kind.connect_selected_notify(move |d| {
-            ui.cfg.borrow_mut().kind_style = KindStyle::ALL[d.selected() as usize % KindStyle::ALL.len()];
-            changed(&ui, Apply::List);
-        });
-    }
+    // --- карточки: тип записи ---
+    body.append(&section("Карточки: тип записи"));
     body.append(&row(
-        "Тип записи",
-        Some("Текст, картинка или файлы. Значок стоит в строке подписи — если подписи выключены, его не видно"),
-        &kind,
+        "Вид",
+        Some("Как отличать текст, картинки и файлы"),
+        &choice(ui, &KindStyle::ALL, KindStyle::label, |c| c.kind_style, |c, v| c.kind_style = v, Apply::List),
     ));
     body.append(&row(
-        "Значок текста",
+        "Где значок",
+        Some("Для видов со значком. «В подписи» — только когда подписи включены"),
+        &choice(ui, &IconPos::ALL, IconPos::label, |c| c.kind_icon_pos, |c, v| c.kind_icon_pos = v, Apply::List),
+    ));
+    body.append(&row(
+        "Размер значка, px",
+        Some("И значка, и плитки"),
+        &spin(ui, 8.0, 48.0, 1.0, |c| c.kind_icon_size as f64, |c, v| c.kind_icon_size = v as i32, Apply::Style),
+    ));
+    body.append(&row(
+        "Ширина полоски, px",
+        None,
+        &spin(ui, 1.0, 12.0, 1.0, |c| c.stripe_width as f64, |c, v| c.stripe_width = v as i32, Apply::Style),
+    ));
+    body.append(&row(
+        "Цвет: текст",
         None,
         &color(ui, |c| c.kind_text_color.clone(), |c, v| c.kind_text_color = v),
     ));
     body.append(&row(
-        "Значок картинок",
+        "Цвет: картинки",
         None,
         &color(ui, |c| c.kind_image_color.clone(), |c, v| c.kind_image_color = v),
     ));
     body.append(&row(
-        "Значок файлов",
+        "Цвет: файлы",
         None,
         &color(ui, |c| c.kind_files_color.clone(), |c, v| c.kind_files_color = v),
     ));
-    let act_names: Vec<&str> = ActionsMode::ALL.iter().map(|m| m.label()).collect();
-    let act = gtk4::DropDown::from_strings(&act_names);
-    act.set_selected(ActionsMode::ALL.iter().position(|m| *m == ui.cfg.borrow().actions_mode).unwrap_or(0) as u32);
-    {
-        let ui = ui.clone();
-        act.connect_selected_notify(move |d| {
-            ui.cfg.borrow_mut().actions_mode = ActionsMode::ALL[d.selected() as usize % ActionsMode::ALL.len()];
-            changed(&ui, Apply::List);
-        });
+
+    // --- карточки: кнопки ---
+    body.append(&section("Карточки: кнопки"));
+    let places: [(&str, fn(&Config) -> Place, fn(&mut Config, Place)); 5] = [
+        ("Закрепить", |c| c.place_pin, |c, v| c.place_pin = v),
+        ("Изменить", |c| c.place_edit, |c, v| c.place_edit = v),
+        ("Вставить как…", |c| c.place_paste, |c, v| c.place_paste = v),
+        ("Меню записи «⋮»", |c| c.place_menu, |c, v| c.place_menu = v),
+        ("Удалить", |c| c.place_delete, |c, v| c.place_delete = v),
+    ];
+    for (title, get, set) in places {
+        body.append(&row(
+            title,
+            None,
+            &choice(ui, &Place::ALL, Place::label, get, set, Apply::List),
+        ));
     }
     body.append(&row(
-        "Кнопки записи",
-        Some("«Поверх» не отнимает места у текста: кнопки появляются в правом верхнем углу карточки. «Колонкой справа» — место под них занято всегда"),
-        &act,
+        "Колонка справа",
+        Some("Кнопки «В колонке справа» видны всегда и занимают место справа от текста"),
+        &choice(ui, &ColumnLayout::ALL, ColumnLayout::label, |c| c.column_layout, |c, v| c.column_layout = v, Apply::List),
+    ));
+    body.append(&row(
+        "Колонку — только при наведении",
+        Some("Место под колонку остаётся, но кнопки видны при наведении и у выбранной записи"),
+        &switch(ui, |c| c.column_on_hover, |c, v| c.column_on_hover = v, Apply::List),
+    ));
+    body.append(&row(
+        "Всплывающие кнопки",
+        Some("Когда показывать пилюлю в правом верхнем углу текста. Места у текста она не занимает"),
+        &choice(ui, &ActionsMode::ALL, ActionsMode::label, |c| c.actions_mode, |c, v| c.actions_mode = v, Apply::List),
     ));
     body.append(&row(
         "Подсказка «⋮» в углу",
-        Some("Показывает, что при наведении на карточку появятся кнопки"),
+        Some("Показывает, что при наведении появятся кнопки"),
         &switch(ui, |c| c.actions_hint, |c, v| c.actions_hint = v, Apply::List),
     ));
-    // какие кнопки показывать — переключатели со значками
-    let btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let toggles: [(&str, &str, fn(&Config) -> bool, fn(&mut Config, bool)); 4] = [
-        ("cb-pin-symbolic", "Закрепить", |c| c.btn_pin, |c, v| c.btn_pin = v),
-        ("cb-edit-symbolic", "Изменить", |c| c.btn_edit, |c, v| c.btn_edit = v),
-        ("edit-paste-symbolic", "Вставить как…", |c| c.btn_paste, |c, v| c.btn_paste = v),
-        ("window-close-symbolic", "Удалить", |c| c.btn_delete, |c, v| c.btn_delete = v),
-    ];
-    for (icon, tip, get, set) in toggles {
-        let t = gtk4::ToggleButton::new();
-        t.set_icon_name(icon);
-        t.set_tooltip_text(Some(tip));
-        t.set_active(get(&ui.cfg.borrow()));
-        let ui = ui.clone();
-        t.connect_toggled(move |t| {
-            set(&mut ui.cfg.borrow_mut(), t.is_active());
-            changed(&ui, Apply::List);
-        });
-        btns.append(&t);
-    }
     body.append(&row(
-        "Какие кнопки показывать",
-        Some("Всё это есть и в меню по правой кнопке, и на клавишах"),
-        &btns,
+        "Размер значков кнопок, px",
+        None,
+        &spin(ui, 10.0, 40.0, 1.0, |c| c.button_icon_size as f64, |c, v| c.button_icon_size = v as i32, Apply::Style),
     ));
 
     // --- поведение ---

@@ -165,50 +165,59 @@ window.copyboard row.card:selected label {{ color: {text}; }}
 window.copyboard row.card.checked {{ background-color: {accent_sel}; border-color: {accent_soft}; }}
 window.copyboard row.card.checked:selected {{ border-color: {accent}; }}
 
-/* тип записи: полоска слева, значок в подписи или плитка */
+/* тип записи: полоска слева, значок у первой строки / в подписи, или плитка */
 window.copyboard row.card .stripe {{
-  min-width: 3px; border-radius: 99px; margin: 2px 0 2px -4px;
+  min-width: {stripe_w}px; border-radius: 99px; margin: 2px 0 2px -4px;
   transition: background-color 140ms, box-shadow 140ms;
 }}
 window.copyboard row.card.k-text .stripe {{ background-color: {k_text_stripe}; }}
 window.copyboard row.card.k-image .stripe {{ background-color: {k_image_stripe}; }}
 window.copyboard row.card.k-files .stripe {{ background-color: {k_files_stripe}; }}
 window.copyboard row.card.checked .stripe {{ background-color: {accent}; box-shadow: 0 0 8px {accent_glow}; }}
-window.copyboard .kind-icon {{ -gtk-icon-size: 12px; opacity: 0.9; }}
+window.copyboard .kind-icon {{ -gtk-icon-size: {kind_sz}px; opacity: 0.9; }}
+/* высота первой строки текста: значок встаёт вровень с ней */
+window.copyboard .kind-top {{ min-height: 1.45em; margin-right: -2px; }}
 window.copyboard row.k-text .kind-icon {{ color: {k_text}; }}
 window.copyboard row.k-image .kind-icon {{ color: {k_image}; }}
 window.copyboard row.k-files .kind-icon {{ color: {k_files}; }}
 window.copyboard row.checked .kind-icon {{ color: {accent}; opacity: 1; }}
 window.copyboard .chip {{
-  min-width: 2.2em; min-height: 2.2em; border-radius: {r_btn}px; margin-top: 1px;
+  min-width: {chip_sz}px; min-height: {chip_sz}px; border-radius: {r_btn}px; margin-top: 1px;
   transition: background-color 140ms;
 }}
+window.copyboard .chip image {{ -gtk-icon-size: {kind_sz}px; color: inherit; }}
 window.copyboard row.k-text .chip {{ background-color: {k_text_soft}; color: {k_text}; }}
 window.copyboard row.k-image .chip {{ background-color: {k_image_soft}; color: {k_image}; }}
 window.copyboard row.k-files .chip {{ background-color: {k_files_soft}; color: {k_files}; }}
-window.copyboard .chip image {{ color: inherit; }}
 window.copyboard row.checked .chip {{ background-color: {accent}; color: {on_accent}; }}
 window.copyboard .pin-mark {{ color: {accent}; -gtk-icon-size: 12px; }}
 
-/* кнопки записи: пилюля поверх карточки (act-hover / act-selected / act-always)
-   или колонка справа (act-side) */
+/* кнопки записи: всплывающая пилюля (act-hover / act-selected / act-always) */
 window.copyboard row.card .actions {{
   opacity: 0; transition: opacity 140ms;
   background-color: {pill_solid}; border-radius: 99px; padding: 1px 3px; border: 1px solid {edge};
-}}
-window.copyboard row.card:not(.act-side) .actions {{
   box-shadow: 0 2px 10px {shadow}, -16px 0 16px -2px {pill_solid};
 }}
 window.copyboard row.card:hover .actions,
 window.copyboard row.card.menu-open .actions,
 window.copyboard row.card.act-selected:selected .actions,
-window.copyboard row.card.act-side:selected .actions,
 window.copyboard row.card.act-always .actions {{ opacity: 1; }}
-window.copyboard row.card .actions button {{
-  background: transparent; min-height: 1.75em; min-width: 1.75em; padding: 0 3px; border-radius: 99px; color: {sub};
+window.copyboard row.card .actions button,
+window.copyboard row.card .side-actions button {{
+  background: transparent; min-height: {btn_box}px; min-width: {btn_box}px; padding: 0; border-radius: 99px; color: {sub};
 }}
-window.copyboard row.card .actions button image {{ color: inherit; }}
-window.copyboard row.card .actions button:hover {{ background: {hover}; color: {text}; }}
+window.copyboard row.card .actions button image,
+window.copyboard row.card .side-actions button image {{ color: inherit; -gtk-icon-size: {btn_sz}px; }}
+window.copyboard row.card .actions button:hover,
+window.copyboard row.card .side-actions button:hover {{ background: {hover}; color: {text}; }}
+window.copyboard row.card .actions button.on,
+window.copyboard row.card .side-actions button.on {{ color: {accent}; }}
+/* колонка справа: видна всегда (или при наведении — col-hover) */
+window.copyboard row.card .side-actions {{ margin: -3px -4px -3px 0; transition: opacity 140ms; }}
+window.copyboard row.card.col-hover .side-actions {{ opacity: 0; }}
+window.copyboard row.card.col-hover:hover .side-actions,
+window.copyboard row.card.col-hover:selected .side-actions,
+window.copyboard row.card.col-hover.menu-open .side-actions {{ opacity: 1; }}
 /* подсказка «⋮»: видна в покое, при наведении на её месте раскрывается пилюля */
 window.copyboard row.card .more-hint {{
   color: {sub}; background-color: {hint_bg}; border: 1px solid {edge_soft};
@@ -303,6 +312,11 @@ tooltip label {{ color: {text}; }}
         k_image_soft = rgba(&c.kind_image_color, 0.14),
         k_files_soft = rgba(&c.kind_files_color, 0.14),
         hint_bg = rgba(text, 0.10),
+        stripe_w = c.stripe_width.clamp(1, 12),
+        kind_sz = c.kind_icon_size.clamp(8, 48),
+        chip_sz = c.kind_icon_size.clamp(8, 48) + 16,
+        btn_sz = c.button_icon_size.clamp(10, 40),
+        btn_box = c.button_icon_size.clamp(10, 40) + 12,
         red = RED,
         red_soft = rgba(RED, 0.18),
         field = rgba(card, (co + 0.12).min(1.0)),
