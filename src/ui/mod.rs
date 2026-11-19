@@ -4,7 +4,7 @@ mod settings;
 mod style;
 
 use crate::clip::{self, Captured};
-use crate::config::{ActionsMode, Config, KindStyle, Position};
+use crate::config::{ActionsMode, ColumnLayout, Config, IconPos, KindStyle, Place, Position};
 use crate::fmt::{self, EditOp, PasteFmt};
 use crate::store::{self, Item, Kind, NewItem, Store};
 use crate::x11::{self, X};
@@ -1112,10 +1112,10 @@ impl Ui {
         if it.pinned {
             row.add_css_class("pinned");
         }
-        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 9);
 
         let id = it.id;
-        // тип записи: тонкая цветная полоска слева + маленький значок в строке подписи
+        // тип записи: цветная полоска слева, значок у первой строки (или в подписи), либо плитка
         let (icon, kind_class, tip) = match it.kind {
             Kind::Text if it.html.is_some() => ("text-x-generic-symbolic", "k-text", "Текст с оформлением"),
             Kind::Text => ("text-x-generic-symbolic", "k-text", "Текст"),
@@ -1145,6 +1145,16 @@ impl Ui {
         } else {
             chip_img.add_css_class("kind-icon");
             chip_img.set_tooltip_text(Some(&format!("{tip} · Ctrl+клик — выделить")));
+            if ks.icon() && cfg.kind_icon_pos == IconPos::Top {
+                // высота как у первой строки — значок встаёт вровень с ней
+                let top = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                top.add_css_class("kind-top");
+                top.set_valign(gtk4::Align::Start);
+                chip_img.set_vexpand(true);
+                chip_img.set_valign(gtk4::Align::Center);
+                top.append(&chip_img);
+                hbox.append(&top);
+            }
         }
         self.chips.borrow_mut().push((chip_img.clone(), icon));
 
@@ -1239,7 +1249,7 @@ impl Ui {
             }
             meta.push(detail);
             let meta_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            if ks.icon() {
+            if ks.icon() && cfg.kind_icon_pos == IconPos::Meta {
                 meta_box.append(&chip_img);
             }
             if it.pinned {
@@ -1253,31 +1263,60 @@ impl Ui {
             meta_box.append(&ml);
             content.append(&meta_box);
         }
-        hbox.append(&content);
-
-        // кнопки записи: пилюля поверх правого верхнего угла (место не резервируется)
-        // или, в режиме «Колонкой справа», отдельная колонка
+        // кнопки записи: каждую можно поставить в колонку справа (видна всегда), во всплывающую
+        // пилюлю в правом верхнем углу текста (место не резервируется) или спрятать
         let mode = cfg.actions_mode;
-        let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        actions.add_css_class("actions");
-        actions.set_halign(gtk4::Align::End);
-        actions.set_valign(gtk4::Align::Start);
-        if cfg.btn_pin {
+        let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        pill.add_css_class("actions");
+        pill.set_halign(gtk4::Align::End);
+        pill.set_valign(gtk4::Align::Start);
+        let column = gtk4::Box::new(
+            if cfg.column_layout == ColumnLayout::Vertical {
+                gtk4::Orientation::Vertical
+            } else {
+                gtk4::Orientation::Horizontal
+            },
+            0,
+        );
+        column.add_css_class("side-actions");
+        column.set_valign(gtk4::Align::Start);
+        let put = |place: Place, w: &gtk4::Widget| match place {
+            Place::Column => column.append(w),
+            Place::Hover => pill.append(w),
+            Place::Hidden => {}
+        };
+        // пока открыто меню кнопки, кнопки не гаснут
+        let keep_open = |mb: &gtk4::MenuButton| {
+            let row_w = row.downgrade();
+            mb.connect_active_notify(move |mb| {
+                if let Some(r) = row_w.upgrade() {
+                    if mb.is_active() {
+                        r.add_css_class("menu-open");
+                    } else {
+                        r.remove_css_class("menu-open");
+                    }
+                }
+            });
+        };
+        if cfg.place_pin != Place::Hidden {
             let pin = icon_button(
                 "cb-pin-symbolic",
                 if it.pinned { "Открепить (Ctrl+P)" } else { "Закрепить (Ctrl+P)" },
             );
             pin.set_action_name(Some("win.pin"));
             pin.set_action_target_value(Some(&id.to_string().to_variant()));
-            actions.append(&pin);
+            if it.pinned {
+                pin.add_css_class("on");
+            }
+            put(cfg.place_pin, pin.upcast_ref());
         }
-        if cfg.btn_edit && it.kind != Kind::Image {
+        if cfg.place_edit != Place::Hidden && it.kind != Kind::Image {
             let edit = icon_button("cb-edit-symbolic", "Изменить (Ctrl+E)");
             edit.set_action_name(Some("win.edit"));
             edit.set_action_target_value(Some(&id.to_string().to_variant()));
-            actions.append(&edit);
+            put(cfg.place_edit, edit.upcast_ref());
         }
-        if cfg.btn_paste {
+        if cfg.place_paste != Place::Hidden {
             let formats = gtk4::MenuButton::builder()
                 .icon_name("edit-paste-symbolic")
                 .tooltip_text("Вставить как… (Ctrl+Enter)")
@@ -1288,37 +1327,43 @@ impl Ui {
                     mb.set_menu_model(Some(&ui.item_menu(&it)));
                 }
             });
-            // пока открыто меню «Вставить как…», пилюля не гаснет
-            let row_w = row.downgrade();
-            formats.connect_active_notify(move |mb| {
-                if let Some(r) = row_w.upgrade() {
-                    if mb.is_active() {
-                        r.add_css_class("menu-open");
-                    } else {
-                        r.remove_css_class("menu-open");
-                    }
+            keep_open(&formats);
+            put(cfg.place_paste, formats.upcast_ref());
+        }
+        if cfg.place_menu != Place::Hidden {
+            // всё меню записи (как по правой кнопке)
+            let menu = gtk4::MenuButton::builder()
+                .icon_name("view-more-symbolic")
+                .tooltip_text("Меню записи (ПКМ)")
+                .build();
+            let ui = self.clone();
+            menu.set_create_popup_func(move |mb| {
+                if let Some(it) = ui.item(id) {
+                    mb.set_menu_model(Some(&ui.item_menu(&it)));
                 }
             });
-            actions.append(&formats);
+            keep_open(&menu);
+            put(cfg.place_menu, menu.upcast_ref());
         }
-        if cfg.btn_delete {
+        if cfg.place_delete != Place::Hidden {
             let del = icon_button("window-close-symbolic", "Удалить (Del)");
             del.set_action_name(Some("win.delete"));
             del.set_action_target_value(Some(&id.to_string().to_variant()));
-            actions.append(&del);
+            put(cfg.place_delete, del.upcast_ref());
         }
-        let has_buttons = actions.first_child().is_some();
         row.add_css_class(match mode {
-            ActionsMode::Hover => "act-hover",
+            ActionsMode::Hover | ActionsMode::Side => "act-hover",
             ActionsMode::Selected => "act-selected",
             ActionsMode::Always => "act-always",
-            ActionsMode::Side => "act-side",
         });
+        if cfg.column_on_hover {
+            row.add_css_class("col-hover");
+        }
+        // пилюля лежит поверх текста (без колонки), колонка — отдельно справа
         let over = gtk4::Overlay::new();
-        over.set_child(Some(&hbox));
-        if has_buttons && mode == ActionsMode::Side {
-            hbox.append(&actions);
-        } else if has_buttons {
+        over.set_child(Some(&content));
+        over.set_hexpand(true);
+        if pill.first_child().is_some() {
             // подсказка «⋮»: на её месте при наведении появляется пилюля с кнопками
             if cfg.actions_hint && mode != ActionsMode::Always {
                 let hint = gtk4::Image::from_icon_name("view-more-symbolic");
@@ -1328,14 +1373,18 @@ impl Ui {
                 hint.set_can_target(false);
                 over.add_overlay(&hint);
             }
-            over.add_overlay(&actions);
+            over.add_overlay(&pill);
+        }
+        hbox.append(&over);
+        if column.first_child().is_some() {
+            hbox.append(&column);
         }
         // обёртка для анимации удаления (схлопывание по высоте)
         let rev = gtk4::Revealer::builder()
             .transition_type(gtk4::RevealerTransitionType::SlideUp)
             .transition_duration(170)
             .reveal_child(true)
-            .child(&over)
+            .child(&hbox)
             .build();
         row.set_child(Some(&rev));
 

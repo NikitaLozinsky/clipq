@@ -60,30 +60,92 @@ impl KindStyle {
     }
 }
 
-/// Когда и где показывать кнопки записи.
+/// Когда появляются всплывающие кнопки (пилюля в правом верхнем углу).
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ActionsMode {
-    /// Поверх карточки, при наведении мыши.
+    /// При наведении мыши.
     #[default]
     Hover,
-    /// Поверх карточки: при наведении и у выбранной записи.
+    /// При наведении и у выбранной записи.
     Selected,
-    /// Поверх карточки, всегда.
+    /// Всегда.
     Always,
-    /// Отдельной колонкой справа (место под кнопки занято всегда).
+    /// Старое значение «колонкой справа»: при загрузке кнопки переносятся в колонку.
     Side,
 }
 
 impl ActionsMode {
-    pub const ALL: [ActionsMode; 4] =
-        [ActionsMode::Hover, ActionsMode::Selected, ActionsMode::Always, ActionsMode::Side];
+    pub const ALL: [ActionsMode; 3] = [ActionsMode::Hover, ActionsMode::Selected, ActionsMode::Always];
     pub fn label(self) -> &'static str {
         match self {
-            ActionsMode::Hover => "Поверх, при наведении",
-            ActionsMode::Selected => "Поверх, при наведении и у выбранной",
-            ActionsMode::Always => "Поверх, всегда",
-            ActionsMode::Side => "Колонкой справа",
+            ActionsMode::Hover | ActionsMode::Side => "При наведении",
+            ActionsMode::Selected => "При наведении и у выбранной",
+            ActionsMode::Always => "Всегда",
+        }
+    }
+}
+
+/// Где значок типа записи.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum IconPos {
+    /// Слева от первой строки.
+    #[default]
+    Top,
+    /// В строке подписи.
+    Meta,
+}
+
+impl IconPos {
+    pub const ALL: [IconPos; 2] = [IconPos::Top, IconPos::Meta];
+    pub fn label(self) -> &'static str {
+        match self {
+            IconPos::Top => "Сверху, у первой строки",
+            IconPos::Meta => "Внизу, в подписи",
+        }
+    }
+}
+
+/// Куда поставить кнопку записи.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Place {
+    /// В колонку справа — видна всегда.
+    Column,
+    /// Во всплывающие кнопки (при наведении).
+    #[default]
+    Hover,
+    /// Не показывать (остаются клавиши и меню ПКМ).
+    Hidden,
+}
+
+impl Place {
+    pub const ALL: [Place; 3] = [Place::Column, Place::Hover, Place::Hidden];
+    pub fn label(self) -> &'static str {
+        match self {
+            Place::Column => "В колонке справа",
+            Place::Hover => "Всплывает при наведении",
+            Place::Hidden => "Не показывать",
+        }
+    }
+}
+
+/// Колонка кнопок справа: столбиком или в строку.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColumnLayout {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+impl ColumnLayout {
+    pub const ALL: [ColumnLayout; 2] = [ColumnLayout::Vertical, ColumnLayout::Horizontal];
+    pub fn label(self) -> &'static str {
+        match self {
+            ColumnLayout::Vertical => "Столбиком",
+            ColumnLayout::Horizontal => "В строку",
         }
     }
 }
@@ -131,15 +193,37 @@ pub struct Config {
     pub kind_text_color: String,
     pub kind_image_color: String,
     pub kind_files_color: String,
-    /// Кнопки записи: когда и где.
+    /// Где значок типа: сверху у первой строки или в подписи.
+    pub kind_icon_pos: IconPos,
+    /// Размер значка типа (и плитки), px.
+    pub kind_icon_size: i32,
+    /// Ширина цветной полоски, px.
+    pub stripe_width: i32,
+    /// Когда появляются всплывающие кнопки.
     pub actions_mode: ActionsMode,
     /// Значок «⋮» в углу карточки — подсказка, что при наведении появятся кнопки.
     pub actions_hint: bool,
-    /// Какие кнопки показывать.
-    pub btn_pin: bool,
-    pub btn_edit: bool,
-    pub btn_paste: bool,
-    pub btn_delete: bool,
+    /// Куда ставить каждую кнопку: колонка справа, всплывающие, не показывать.
+    pub place_pin: Place,
+    pub place_edit: Place,
+    pub place_paste: Place,
+    pub place_menu: Place,
+    pub place_delete: Place,
+    /// Колонка кнопок: столбиком или в строку.
+    pub column_layout: ColumnLayout,
+    /// Колонку показывать только при наведении (иначе — всегда).
+    pub column_on_hover: bool,
+    /// Размер значков на кнопках записи, px.
+    pub button_icon_size: i32,
+    /// Старые переключатели кнопок (до place_*): только для переноса.
+    #[serde(skip_serializing)]
+    pub btn_pin: Option<bool>,
+    #[serde(skip_serializing)]
+    pub btn_edit: Option<bool>,
+    #[serde(skip_serializing)]
+    pub btn_paste: Option<bool>,
+    #[serde(skip_serializing)]
+    pub btn_delete: Option<bool>,
     /// Подсказки по клавишам внизу окна.
     pub show_hints: bool,
 
@@ -201,12 +285,23 @@ impl Default for Config {
             kind_text_color: "#b4befe".into(),
             kind_image_color: "#fab387".into(),
             kind_files_color: "#a6e3a1".into(),
+            kind_icon_pos: IconPos::Top,
+            kind_icon_size: 14,
+            stripe_width: 3,
             actions_mode: ActionsMode::Hover,
             actions_hint: true,
-            btn_pin: true,
-            btn_edit: true,
-            btn_paste: true,
-            btn_delete: true,
+            place_pin: Place::Hover,
+            place_edit: Place::Hover,
+            place_paste: Place::Hover,
+            place_menu: Place::Hidden,
+            place_delete: Place::Hover,
+            column_layout: ColumnLayout::Vertical,
+            column_on_hover: false,
+            button_icon_size: 16,
+            btn_pin: None,
+            btn_edit: None,
+            btn_paste: None,
+            btn_delete: None,
             show_hints: true,
             max_items: 500,
             store_images: true,
@@ -247,10 +342,32 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
+        let mut c: Self = std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        c.migrate();
+        c
+    }
+
+    /// Перенос старых настроек кнопок: btn_* = false → «не показывать», «колонкой справа» → колонка.
+    fn migrate(&mut self) {
+        let side = self.actions_mode == ActionsMode::Side;
+        for (old, place) in [
+            (self.btn_pin.take(), &mut self.place_pin),
+            (self.btn_edit.take(), &mut self.place_edit),
+            (self.btn_paste.take(), &mut self.place_paste),
+            (self.btn_delete.take(), &mut self.place_delete),
+        ] {
+            if old == Some(false) {
+                *place = Place::Hidden;
+            } else if side && *place == Place::Hover {
+                *place = Place::Column;
+            }
+        }
+        if side {
+            self.actions_mode = ActionsMode::Hover;
+        }
     }
 
     pub fn save(&self) {
@@ -275,5 +392,24 @@ impl Config {
 
     pub fn is_ignored(&self, class: &str) -> bool {
         !class.is_empty() && self.ignore_classes.iter().any(|c| c.eq_ignore_ascii_case(class))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_old_buttons() {
+        let mut c: Config =
+            serde_json::from_str(r#"{"actions_mode":"side","btn_edit":false,"btn_pin":true}"#).unwrap();
+        c.migrate();
+        assert_eq!(c.place_edit, Place::Hidden);
+        assert_eq!(c.place_pin, Place::Column);
+        assert_eq!(c.place_delete, Place::Column);
+        assert_eq!(c.place_menu, Place::Hidden);
+        assert_eq!(c.actions_mode, ActionsMode::Hover);
+        // старые поля не пишутся обратно
+        assert!(!serde_json::to_string(&c).unwrap().contains("btn_"));
     }
 }
