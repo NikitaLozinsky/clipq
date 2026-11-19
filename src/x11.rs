@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, KeyButMask,
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, KeyButMask,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -64,6 +64,20 @@ impl X {
     pub fn pointer(&self) -> Option<(i32, i32)> {
         let r = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
         Some((r.root_x as i32, r.root_y as i32))
+    }
+
+    /// Левый верхний угол окна на экране.
+    pub fn window_pos(&self, win: u32) -> Option<(i32, i32)> {
+        let r = self.conn.translate_coordinates(win, self.root, 0, 0).ok()?.reply().ok()?;
+        Some((r.dst_x as i32, r.dst_y as i32))
+    }
+
+    /// Передвинуть окно (bspwm выполняет такой запрос для плавающих окон).
+    pub fn move_window(&self, win: u32, x: i32, y: i32) {
+        let aux = ConfigureWindowAux::new().x(x).y(y);
+        if self.conn.configure_window(win, &aux).is_ok() {
+            let _ = self.conn.flush();
+        }
     }
 
     /// Попросить оконный менеджер отдать фокус окну (EWMH _NET_ACTIVE_WINDOW).

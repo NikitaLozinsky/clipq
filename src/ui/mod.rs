@@ -4,7 +4,7 @@ mod settings;
 mod style;
 
 use crate::clip::{self, Captured};
-use crate::config::{ActionsMode, ColumnLayout, Config, IconPos, KindStyle, Place, Position};
+use crate::config::{ColumnLayout, Config, IconPos, KindStyle, Position};
 use crate::fmt::{self, EditOp, PasteFmt};
 use crate::store::{self, Item, Kind, NewItem, Store};
 use crate::x11::{self, X};
@@ -516,6 +516,7 @@ impl Ui {
             [&fr_back, &fr_apply],
         );
         ui.install_actions();
+        ui.drag_by(&top);
         ui.watch_clipboard();
         // клики мимо окна (XInput2) — прятать окно
         let (tx, rx) = async_channel::unbounded();
@@ -662,6 +663,45 @@ impl Ui {
         self.hide();
     }
 
+    /// Перетаскивание окна за пустое место виджета (шапки): окно плавающее, поэтому
+    /// достаточно ConfigureWindow — bspwm его выполняет. Кнопки свои клики забирают сами.
+    fn drag_by(self: &Rc<Self>, w: &impl IsA<gtk4::Widget>) {
+        let g = gtk4::GestureDrag::new();
+        g.set_button(1);
+        // (окно, его x, y, курсор x, y) в начале перетаскивания
+        let start: Rc<Cell<Option<(u32, i32, i32, i32, i32)>>> = Rc::new(Cell::new(None));
+        let ui = self.clone();
+        let st = start.clone();
+        g.connect_drag_begin(move |_, _, _| {
+            st.set(None);
+            let Some(x) = &ui.x else { return };
+            let Some(win) = x.active_window().filter(|&w| x.wm_class(w) == "copyboard") else { return };
+            if let (Some((wx, wy)), Some((px, py))) = (x.window_pos(win), x.pointer()) {
+                st.set(Some((win, wx, wy, px, py)));
+            }
+        });
+        let ui = self.clone();
+        let st = start.clone();
+        g.connect_drag_update(move |_, _, _| {
+            let (Some(x), Some((win, wx, wy, px, py))) = (&ui.x, st.get()) else { return };
+            if let Some((cx, cy)) = x.pointer() {
+                x.move_window(win, wx + cx - px, wy + cy - py);
+            }
+        });
+        let ui = self.clone();
+        g.connect_drag_end(move |_, _, _| {
+            // смещение жеста тут ≈ 0: виджет едет вместе с курсором — сравниваем положение окна
+            let (Some(x), Some((win, wx, wy, ..))) = (&ui.x, start.take()) else { return };
+            if let Some(pos) = x.window_pos(win)
+                && pos != (wx, wy)
+            {
+                ui.cfg.borrow_mut().last_pos = Some(pos);
+                ui.save_cfg_later();
+            }
+        });
+        w.add_controller(g);
+    }
+
     /// Положение окна: одноразовое правило bspwm перед показом.
     fn place_window(&self) {
         let cfg = self.cfg.borrow();
@@ -684,6 +724,7 @@ impl Ui {
         let (x, y) = match cfg.position {
             Position::Center => (mx + (mw - w) / 2, my + (mh - h) / 2),
             Position::Top => (mx + (mw - w) / 2, my + mh / 12),
+            Position::Last => cfg.last_pos.unwrap_or((mx + (mw - w) / 2, my + (mh - h) / 2)),
             Position::Cursor => (
                 (px - w / 2).clamp(mx + 10, mx + mw - w - 10),
                 (py - 30).clamp(my + 10, my + mh - h - 10),
@@ -1263,13 +1304,9 @@ impl Ui {
             meta_box.append(&ml);
             content.append(&meta_box);
         }
-        // кнопки записи: каждую можно поставить в колонку справа (видна всегда), во всплывающую
-        // пилюлю в правом верхнем углу текста (место не резервируется) или спрятать
-        let mode = cfg.actions_mode;
-        let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        pill.add_css_class("actions");
-        pill.set_halign(gtk4::Align::End);
-        pill.set_valign(gtk4::Align::Start);
+        hbox.append(&content);
+
+        // колонка кнопок справа: выбранные в настройках кнопки и «⋮» — всё меню записи
         let column = gtk4::Box::new(
             if cfg.column_layout == ColumnLayout::Vertical {
                 gtk4::Orientation::Vertical
@@ -1280,12 +1317,7 @@ impl Ui {
         );
         column.add_css_class("side-actions");
         column.set_valign(gtk4::Align::Start);
-        let put = |place: Place, w: &gtk4::Widget| match place {
-            Place::Column => column.append(w),
-            Place::Hover => pill.append(w),
-            Place::Hidden => {}
-        };
-        // пока открыто меню кнопки, кнопки не гаснут
+        // пока открыто меню кнопки, колонка не гаснет (при «только при наведении»)
         let keep_open = |mb: &gtk4::MenuButton| {
             let row_w = row.downgrade();
             mb.connect_active_notify(move |mb| {
@@ -1298,7 +1330,7 @@ impl Ui {
                 }
             });
         };
-        if cfg.place_pin != Place::Hidden {
+        if cfg.col_pin {
             let pin = icon_button(
                 "cb-pin-symbolic",
                 if it.pinned { "Открепить (Ctrl+P)" } else { "Закрепить (Ctrl+P)" },
@@ -1308,15 +1340,15 @@ impl Ui {
             if it.pinned {
                 pin.add_css_class("on");
             }
-            put(cfg.place_pin, pin.upcast_ref());
+            column.append(&pin);
         }
-        if cfg.place_edit != Place::Hidden && it.kind != Kind::Image {
+        if cfg.col_edit && it.kind != Kind::Image {
             let edit = icon_button("cb-edit-symbolic", "Изменить (Ctrl+E)");
             edit.set_action_name(Some("win.edit"));
             edit.set_action_target_value(Some(&id.to_string().to_variant()));
-            put(cfg.place_edit, edit.upcast_ref());
+            column.append(&edit);
         }
-        if cfg.place_paste != Place::Hidden {
+        if cfg.col_paste {
             let formats = gtk4::MenuButton::builder()
                 .icon_name("edit-paste-symbolic")
                 .tooltip_text("Вставить как… (Ctrl+Enter)")
@@ -1324,14 +1356,19 @@ impl Ui {
             let ui = self.clone();
             formats.set_create_popup_func(move |mb| {
                 if let Some(it) = ui.item(id) {
-                    mb.set_menu_model(Some(&ui.item_menu(&it)));
+                    mb.set_menu_model(Some(&ui.paste_menu(&it)));
                 }
             });
             keep_open(&formats);
-            put(cfg.place_paste, formats.upcast_ref());
+            column.append(&formats);
         }
-        if cfg.place_menu != Place::Hidden {
-            // всё меню записи (как по правой кнопке)
+        if cfg.col_delete {
+            let del = icon_button("window-close-symbolic", "Удалить (Del)");
+            del.set_action_name(Some("win.delete"));
+            del.set_action_target_value(Some(&id.to_string().to_variant()));
+            column.append(&del);
+        }
+        if cfg.col_menu {
             let menu = gtk4::MenuButton::builder()
                 .icon_name("view-more-symbolic")
                 .tooltip_text("Меню записи (ПКМ)")
@@ -1343,39 +1380,11 @@ impl Ui {
                 }
             });
             keep_open(&menu);
-            put(cfg.place_menu, menu.upcast_ref());
+            column.append(&menu);
         }
-        if cfg.place_delete != Place::Hidden {
-            let del = icon_button("window-close-symbolic", "Удалить (Del)");
-            del.set_action_name(Some("win.delete"));
-            del.set_action_target_value(Some(&id.to_string().to_variant()));
-            put(cfg.place_delete, del.upcast_ref());
-        }
-        row.add_css_class(match mode {
-            ActionsMode::Hover | ActionsMode::Side => "act-hover",
-            ActionsMode::Selected => "act-selected",
-            ActionsMode::Always => "act-always",
-        });
         if cfg.column_on_hover {
             row.add_css_class("col-hover");
         }
-        // пилюля лежит поверх текста (без колонки), колонка — отдельно справа
-        let over = gtk4::Overlay::new();
-        over.set_child(Some(&content));
-        over.set_hexpand(true);
-        if pill.first_child().is_some() {
-            // подсказка «⋮»: на её месте при наведении появляется пилюля с кнопками
-            if cfg.actions_hint && mode != ActionsMode::Always {
-                let hint = gtk4::Image::from_icon_name("view-more-symbolic");
-                hint.add_css_class("more-hint");
-                hint.set_halign(gtk4::Align::End);
-                hint.set_valign(gtk4::Align::Start);
-                hint.set_can_target(false);
-                over.add_overlay(&hint);
-            }
-            over.add_overlay(&pill);
-        }
-        hbox.append(&over);
         if column.first_child().is_some() {
             hbox.append(&column);
         }
@@ -1424,9 +1433,14 @@ impl Ui {
         Some(tex)
     }
 
-    fn item_menu(&self, it: &Item) -> gio::Menu {
-        let id = it.id.to_string();
+    /// Только форматы вставки (кнопка «Вставить как…»).
+    fn paste_menu(&self, it: &Item) -> gio::Menu {
         let menu = gio::Menu::new();
+        menu.append_section(Some("Вставить"), &self.paste_section(it));
+        menu
+    }
+
+    fn paste_section(&self, it: &Item) -> gio::Menu {
         let paste = gio::Menu::new();
         for f in PasteFmt::for_kind(it.kind, it.html.is_some()) {
             let mi = gio::MenuItem::new(Some(f.label()), None);
@@ -1444,7 +1458,13 @@ impl Ui {
             mi.set_action_and_target_value(Some("win.ocr"), Some(&format!("{}:edit", it.id).to_variant()));
             paste.append_item(&mi);
         }
-        menu.append_section(Some("Вставить"), &paste);
+        paste
+    }
+
+    fn item_menu(&self, it: &Item) -> gio::Menu {
+        let id = it.id.to_string();
+        let menu = gio::Menu::new();
+        menu.append_section(Some("Вставить"), &self.paste_section(it));
         let other = gio::Menu::new();
         let add = |m: &gio::Menu, text: &str, action: &str| {
             let mi = gio::MenuItem::new(Some(text), None);
