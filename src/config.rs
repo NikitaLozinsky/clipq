@@ -13,15 +13,18 @@ pub enum Position {
     Cursor,
     /// Сверху по центру.
     Top,
+    /// Там, куда окно перетащили в последний раз (за шапку).
+    Last,
 }
 
 impl Position {
-    pub const ALL: [Position; 3] = [Position::Center, Position::Cursor, Position::Top];
+    pub const ALL: [Position; 4] = [Position::Center, Position::Cursor, Position::Top, Position::Last];
     pub fn label(self) -> &'static str {
         match self {
             Position::Center => "По центру экрана",
             Position::Cursor => "У курсора мыши",
             Position::Top => "Сверху по центру",
+            Position::Last => "Где оставили",
         }
     }
 }
@@ -60,32 +63,6 @@ impl KindStyle {
     }
 }
 
-/// Когда появляются всплывающие кнопки (пилюля в правом верхнем углу).
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum ActionsMode {
-    /// При наведении мыши.
-    #[default]
-    Hover,
-    /// При наведении и у выбранной записи.
-    Selected,
-    /// Всегда.
-    Always,
-    /// Старое значение «колонкой справа»: при загрузке кнопки переносятся в колонку.
-    Side,
-}
-
-impl ActionsMode {
-    pub const ALL: [ActionsMode; 3] = [ActionsMode::Hover, ActionsMode::Selected, ActionsMode::Always];
-    pub fn label(self) -> &'static str {
-        match self {
-            ActionsMode::Hover | ActionsMode::Side => "При наведении",
-            ActionsMode::Selected => "При наведении и у выбранной",
-            ActionsMode::Always => "Всегда",
-        }
-    }
-}
-
 /// Где значок типа записи.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -107,28 +84,13 @@ impl IconPos {
     }
 }
 
-/// Куда поставить кнопку записи.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// Место кнопки в прежних настройках (place_*): нужно только для переноса.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub enum Place {
-    /// В колонку справа — видна всегда.
     Column,
-    /// Во всплывающие кнопки (при наведении).
-    #[default]
     Hover,
-    /// Не показывать (остаются клавиши и меню ПКМ).
     Hidden,
-}
-
-impl Place {
-    pub const ALL: [Place; 3] = [Place::Column, Place::Hover, Place::Hidden];
-    pub fn label(self) -> &'static str {
-        match self {
-            Place::Column => "В колонке справа",
-            Place::Hover => "Всплывает при наведении",
-            Place::Hidden => "Не показывать",
-        }
-    }
 }
 
 /// Колонка кнопок справа: столбиком или в строку.
@@ -199,31 +161,30 @@ pub struct Config {
     pub kind_icon_size: i32,
     /// Ширина цветной полоски, px.
     pub stripe_width: i32,
-    /// Когда появляются всплывающие кнопки.
-    pub actions_mode: ActionsMode,
-    /// Значок «⋮» в углу карточки — подсказка, что при наведении появятся кнопки.
-    pub actions_hint: bool,
-    /// Куда ставить каждую кнопку: колонка справа, всплывающие, не показывать.
-    pub place_pin: Place,
-    pub place_edit: Place,
-    pub place_paste: Place,
-    pub place_menu: Place,
-    pub place_delete: Place,
-    /// Колонка кнопок: столбиком или в строку.
+    /// Кнопки в колонке справа (всё остальное — в меню «⋮» и по правой кнопке).
+    pub col_pin: bool,
+    pub col_edit: bool,
+    pub col_paste: bool,
+    pub col_delete: bool,
+    /// Кнопка «⋮» — меню записи.
+    pub col_menu: bool,
+    /// Кнопки в колонке: столбиком или в строку.
     pub column_layout: ColumnLayout,
     /// Колонку показывать только при наведении (иначе — всегда).
     pub column_on_hover: bool,
     /// Размер значков на кнопках записи, px.
     pub button_icon_size: i32,
-    /// Старые переключатели кнопок (до place_*): только для переноса.
+    /// Где окно оставили (левый верхний угол, px X11) — для «Где открывать: где оставили».
+    pub last_pos: Option<(i32, i32)>,
+    /// Прежние места кнопок: только для переноса в col_*.
     #[serde(skip_serializing)]
-    pub btn_pin: Option<bool>,
+    pub place_pin: Option<Place>,
     #[serde(skip_serializing)]
-    pub btn_edit: Option<bool>,
+    pub place_edit: Option<Place>,
     #[serde(skip_serializing)]
-    pub btn_paste: Option<bool>,
+    pub place_paste: Option<Place>,
     #[serde(skip_serializing)]
-    pub btn_delete: Option<bool>,
+    pub place_delete: Option<Place>,
     /// Подсказки по клавишам внизу окна.
     pub show_hints: bool,
 
@@ -288,20 +249,19 @@ impl Default for Config {
             kind_icon_pos: IconPos::Top,
             kind_icon_size: 14,
             stripe_width: 3,
-            actions_mode: ActionsMode::Hover,
-            actions_hint: true,
-            place_pin: Place::Hover,
-            place_edit: Place::Hover,
-            place_paste: Place::Hover,
-            place_menu: Place::Hidden,
-            place_delete: Place::Hover,
+            col_pin: false,
+            col_edit: false,
+            col_paste: false,
+            col_delete: false,
+            col_menu: true,
             column_layout: ColumnLayout::Vertical,
             column_on_hover: false,
             button_icon_size: 16,
-            btn_pin: None,
-            btn_edit: None,
-            btn_paste: None,
-            btn_delete: None,
+            last_pos: None,
+            place_pin: None,
+            place_edit: None,
+            place_paste: None,
+            place_delete: None,
             show_hints: true,
             max_items: 500,
             store_images: true,
@@ -350,23 +310,17 @@ impl Config {
         c
     }
 
-    /// Перенос старых настроек кнопок: btn_* = false → «не показывать», «колонкой справа» → колонка.
+    /// Перенос прежних мест кнопок: «в колонке справа» → кнопка в колонке.
     fn migrate(&mut self) {
-        let side = self.actions_mode == ActionsMode::Side;
-        for (old, place) in [
-            (self.btn_pin.take(), &mut self.place_pin),
-            (self.btn_edit.take(), &mut self.place_edit),
-            (self.btn_paste.take(), &mut self.place_paste),
-            (self.btn_delete.take(), &mut self.place_delete),
+        for (old, col) in [
+            (self.place_pin.take(), &mut self.col_pin),
+            (self.place_edit.take(), &mut self.col_edit),
+            (self.place_paste.take(), &mut self.col_paste),
+            (self.place_delete.take(), &mut self.col_delete),
         ] {
-            if old == Some(false) {
-                *place = Place::Hidden;
-            } else if side && *place == Place::Hover {
-                *place = Place::Column;
+            if old == Some(Place::Column) {
+                *col = true;
             }
-        }
-        if side {
-            self.actions_mode = ActionsMode::Hover;
         }
     }
 
@@ -401,15 +355,14 @@ mod tests {
 
     #[test]
     fn migrate_old_buttons() {
-        let mut c: Config =
-            serde_json::from_str(r#"{"actions_mode":"side","btn_edit":false,"btn_pin":true}"#).unwrap();
+        let mut c: Config = serde_json::from_str(
+            r#"{"actions_mode":"always","place_paste":"column","place_pin":"hover","place_menu":"column"}"#,
+        )
+        .unwrap();
         c.migrate();
-        assert_eq!(c.place_edit, Place::Hidden);
-        assert_eq!(c.place_pin, Place::Column);
-        assert_eq!(c.place_delete, Place::Column);
-        assert_eq!(c.place_menu, Place::Hidden);
-        assert_eq!(c.actions_mode, ActionsMode::Hover);
+        assert!(c.col_paste && !c.col_pin && c.col_menu);
         // старые поля не пишутся обратно
-        assert!(!serde_json::to_string(&c).unwrap().contains("btn_"));
+        let out = serde_json::to_string(&c).unwrap();
+        assert!(!out.contains("place_") && !out.contains("actions_mode"));
     }
 }

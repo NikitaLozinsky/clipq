@@ -1,7 +1,7 @@
 //! Страница «Настройки»: всё применяется сразу и сохраняется в ~/.config/copyboard/config.json.
 
 use super::Ui;
-use crate::config::{ActionsMode, ColumnLayout, Config, IconPos, KindStyle, Place, Position};
+use crate::config::{ColumnLayout, Config, IconPos, KindStyle, Position};
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, pango};
 use std::rc::Rc;
@@ -366,7 +366,11 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
             changed(&ui, Apply::Nothing);
         });
     }
-    body.append(&row("Где открывать", None, &pos));
+    body.append(&row(
+        "Где открывать",
+        Some("Окно можно перетаскивать мышью за шапку; «Где оставили» — открывать там, куда его перетащили"),
+        &pos,
+    ));
     body.append(&row(
         "Строк текста в карточке",
         None,
@@ -438,39 +442,46 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
 
     // --- карточки: кнопки ---
     body.append(&section("Карточки: кнопки"));
-    let places: [(&str, fn(&Config) -> Place, fn(&mut Config, Place)); 5] = [
-        ("Закрепить", |c| c.place_pin, |c, v| c.place_pin = v),
-        ("Изменить", |c| c.place_edit, |c, v| c.place_edit = v),
-        ("Вставить как…", |c| c.place_paste, |c, v| c.place_paste = v),
-        ("Меню записи «⋮»", |c| c.place_menu, |c, v| c.place_menu = v),
-        ("Удалить", |c| c.place_delete, |c, v| c.place_delete = v),
+    // какие кнопки вынести в колонку — переключатели со значками; остальное — в меню «⋮»
+    let btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let toggles: [(&str, &str, fn(&Config) -> bool, fn(&mut Config, bool)); 5] = [
+        ("cb-pin-symbolic", "Закрепить", |c| c.col_pin, |c, v| c.col_pin = v),
+        ("cb-edit-symbolic", "Изменить", |c| c.col_edit, |c, v| c.col_edit = v),
+        ("edit-paste-symbolic", "Вставить как…", |c| c.col_paste, |c, v| c.col_paste = v),
+        ("window-close-symbolic", "Удалить", |c| c.col_delete, |c, v| c.col_delete = v),
+        ("view-more-symbolic", "«⋮» — всё меню записи", |c| c.col_menu, |c, v| c.col_menu = v),
     ];
-    for (title, get, set) in places {
-        body.append(&row(
-            title,
-            None,
-            &choice(ui, &Place::ALL, Place::label, get, set, Apply::List),
-        ));
+    for (icon, tip, get, set) in toggles {
+        let t = gtk4::ToggleButton::new();
+        t.set_icon_name(icon);
+        t.set_tooltip_text(Some(tip));
+        t.set_active(get(&ui.cfg.borrow()));
+        let ui = ui.clone();
+        t.connect_toggled(move |t| {
+            set(&mut ui.cfg.borrow_mut(), t.is_active());
+            changed(&ui, Apply::List);
+        });
+        btns.append(&t);
     }
+    let btn_row = row(
+        "Кнопки в колонке справа",
+        Some("Включённые видны на каждой карточке. «⋮» открывает всё меню записи (как правая кнопка): вставить как…, скопировать, изменить, закрепить, сохранить, удалить"),
+        &btns,
+    );
+    // пять кнопок не влезают рядом с подписью — подпись сверху, кнопки под ней
+    btn_row.set_orientation(gtk4::Orientation::Vertical);
+    btn_row.set_spacing(6);
+    btns.set_halign(gtk4::Align::Start);
+    body.append(&btn_row);
     body.append(&row(
-        "Колонка справа",
-        Some("Кнопки «В колонке справа» видны всегда и занимают место справа от текста"),
+        "Расположение кнопок",
+        None,
         &choice(ui, &ColumnLayout::ALL, ColumnLayout::label, |c| c.column_layout, |c, v| c.column_layout = v, Apply::List),
     ));
     body.append(&row(
-        "Колонку — только при наведении",
-        Some("Место под колонку остаётся, но кнопки видны при наведении и у выбранной записи"),
+        "Кнопки — только при наведении",
+        Some("Место под колонку остаётся, а кнопки видны при наведении и у выбранной записи"),
         &switch(ui, |c| c.column_on_hover, |c, v| c.column_on_hover = v, Apply::List),
-    ));
-    body.append(&row(
-        "Всплывающие кнопки",
-        Some("Когда показывать пилюлю в правом верхнем углу текста. Места у текста она не занимает"),
-        &choice(ui, &ActionsMode::ALL, ActionsMode::label, |c| c.actions_mode, |c, v| c.actions_mode = v, Apply::List),
-    ));
-    body.append(&row(
-        "Подсказка «⋮» в углу",
-        Some("Показывает, что при наведении появятся кнопки"),
-        &switch(ui, |c| c.actions_hint, |c, v| c.actions_hint = v, Apply::List),
     ));
     body.append(&row(
         "Размер значков кнопок, px",
