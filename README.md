@@ -1,94 +1,264 @@
+<div align="center">
+
 # Copyboard
 
-История буфера обмена в духе Win+V для bspwm/X11 (Rust + GTK4).
+**История буфера обмена в духе `Win+V` для `bspwm` / `X11` на Rust и GTK4**
 
-## Сборка
+[![Rust](https://img.shields.io/badge/Rust-2024%20(1.92%2B)-orange?logo=rust&logoColor=white)](Cargo.toml)
+[![GTK4](https://img.shields.io/badge/GTK-4.14%2B-4a86cf?logo=gtk&logoColor=white)](Cargo.toml)
+[![SQLite](https://img.shields.io/badge/SQLite-bundled-003b57?logo=sqlite&logoColor=white)](Cargo.toml)
+[![X11 / bspwm](https://img.shields.io/badge/WM-bspwm%20%2F%20X11-ff99cc)](src/x11.rs)
+[![Version](https://img.shields.io/badge/version-0.4.0-b4befe)](Cargo.toml)
 
-В RustRover — кнопка **Build** (молоток) или конфигурация «copyboard» (собрать и открыть окно).
-Из терминала: `cargo build` (или `cargo build --release`).
+Быстрый резидентный демон и компактное всплывающее окно с мгновенным поиском, вставкой Markdown → HTML, массовым редактированием, распознаванием текста с картинок (Tesseract OCR) и гибким оформлением в палитре Catppuccin Mocha.
 
-Каталог проекта остался `clipq` (прежнее название), крейт и бинарник — `copyboard`.
-Настройки и история из `~/.config/clipq`, `~/.local/share/clipq` переносятся сами при первом запуске.
+</div>
 
-Хоткей вызывает `~/bin/copyboard`: он берёт самую свежую сборку из `target/release` или `target/debug`.
-Работающий демон сам перезапускается новым бинарником при следующем Super+V.
+---
 
-## Как пользоваться
+## Скриншоты
 
-| Клавиши | Что делает |
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/main.png" alt="Главное окно Copyboard" width="100%"/>
+      <br/><sub><b>Главное окно:</b> поиск, фильтры, закрепление и миниатюры</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/menu.png" alt="Меню форматов вставки" width="100%"/>
+      <br/><sub><b>Меню записи:</b> форматы вставки (Markdown, код, регистр)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/multiselect.png" alt="Множественное выделение" width="100%"/>
+      <br/><sub><b>Множественное выделение:</b> объединение и пакетная правка</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/settings.png" alt="Окно настроек Copyboard" width="100%"/>
+      <br/><sub><b>Настройки:</b> обои, прозрачность, шрифт, цвета и карточки</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Возможности
+
+- **Три типа записей** — текст (включая `text/html`), изображения (`PNG` + автогенерация миниатюр), списки файлов (`text/uri-list` и `x-special/gnome-copied-files`).
+- **Умная автовставка** — возврат фокуса предыдущему окну через `_NET_ACTIVE_WINDOW` и синтез `Ctrl+V` через `XTest` (в терминалах автоматически `Ctrl+Shift+V` для текста, `Ctrl+V` для картинок и экранированные пути для файлов).
+- **Трансформации при вставке** — `Markdown → форматированный HTML`, `Markdown без разметки`, `Блоком кода`, `Одной строкой`, `ВЕРХНИЙ` / `нижний` регистр, пути или имена файлов, сохранение картинки во временный PNG-файл.
+- **Пакетная работа** — выделение по одной (`Ctrl+клик`), диапазоном (`Shift+клик` / `Shift+↑ ↓`), объединение с настраиваемым разделителем, массовые правки (обрезка пробелов, сортировка, уникальные строки, регистр, очистка Markdown) и поиск/замена (в том числе по регулярным выражениям).
+- **Распознавание текста (OCR)** — извлечение текста с изображений по `Alt+V` / `Ctrl+Alt+V` или через CLI `copyboard ocr ID` с предобработкой (оттенки серого, инверсия тёмных скриншотов, апскейл `×2` перед передачей в `tesseract`).
+- **Приватность** — игнорирование записей с подсказкой `x-kde-passwordManagerHint` и копий из указанных `WM_CLASS` (`KeePassXC`, `Bitwarden`, `1Password` по умолчанию).
+- **Мягкое удаление с отменой** — удалённые записи и очистка истории помечаются пакетом в SQLite и легко откатываются по `Ctrl+Z` или кнопкой в тосте; удаление анимируется сдвигом и схлопыванием.
+- **Кастомизация в реальном времени** — обои окна с размытием и затемнением, прозрачность окна и карточек, шрифт, цвета, стиль индикаторов типа, настраиваемая колонка кнопок на карточке, перетаскивание за шапку.
+
+---
+
+## Архитектура
+
+### Модули и связи
+
+```mermaid
+flowchart LR
+    CLI["CLI (main.rs)<br/>clap / миграция clipq"] -->|"$XDG_RUNTIME_DIR/copyboard.sock"| IPC["IPC-сервер (ipc.rs)<br/>UnixStream + async-channel"]
+    IPC --> UI["UI-демон (ui/mod.rs)<br/>GTK4 ApplicationWindow"]
+
+    UI --> Style["Генератор CSS (ui/style.rs)<br/>Catppuccin Mocha + тема"]
+    UI --> Settings["Настройки (ui/settings.rs)<br/>применение на лету"]
+    UI --> Clip["Буфер обмена (clip.rs)<br/>gdk::Clipboard + миниатюры"]
+    UI --> Fmt["Форматы и правка (fmt.rs)<br/>pulldown-cmark + regex"]
+    UI --> Store["Хранилище (store.rs)<br/>SQLite WAL + soft-delete"]
+    UI --> OCR["OCR (ocr.rs)<br/>предобработка + tesseract"]
+    UI --> X11["X11 / bspwm (x11.rs)<br/>XTest + XInput2 + EWMH"]
+    Settings --> Config["Конфиг (config.rs)<br/>~/.config/copyboard/config.json"]
+```
+
+### Жизненный цикл вызова (`Super+V`) и автовставки
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as Пользователь (sxhkd)
+    participant CLI as copyboard CLI
+    participant Daemon as Демон (GTK4 + UI)
+    participant WM as X11 / bspwm
+    participant Target as Активное окно
+
+    User->>CLI: Super+V (copyboard toggle)
+    CLI->>Daemon: "toggle <exe_path>" по Unix-сокету
+    alt Бинарник пересобран
+        Daemon->>Daemon: exec(exe_path, "daemon --then toggle")
+    end
+    Daemon->>WM: Запомнить _NET_ACTIVE_WINDOW и WM_CLASS
+    Daemon->>WM: Одноразовое bspc rule (floating, sticky, геометрия)
+    Daemon-->>User: Показать окно, фокус в строку поиска
+    User->>Daemon: Выбор записи (Enter / Shift+Enter / Ctrl+Enter)
+    Daemon->>Daemon: Установить ContentProvider в gdk::Clipboard
+    Daemon->>WM: Спрятать окно, активировать прежнее окно
+    WM-->>Target: Вернуть фокус
+    Daemon->>Target: XTest: Ctrl+V (или Ctrl+Shift+V в терминале)
+```
+
+### Пайплайн захвата буфера и OCR
+
+```mermaid
+flowchart TD
+    Change["Событие изменения gdk::Clipboard"] --> Guard{"Секрет или ignore_classes?<br/>(x-kde-passwordManagerHint)"}
+    Guard -- Да --> Skip["Пропустить копию"]
+    Guard -- Нет --> Files{"Есть text/uri-list или<br/>gnome-copied-files?"}
+    Files -- Да --> SaveFiles["Сохранить Kind::Files (URI + пути)"]
+    Files -- Нет --> Text{"Есть текст<br/>(непустой)?"}
+    Text -- Да --> SaveText["Сохранить Kind::Text (+ text/html до 4 МБ)"]
+    Text -- Нет --> Image{"Есть PNG / Texture<br/>и включён store_images?"}
+    Image -- Да --> Thumb["Генерация миниатюры (image crate)<br/>и сохранение Kind::Image"]
+    Image -- Нет --> HtmlFallback["Fallback: text/html -> plain text"]
+
+    OcrTrigger["Alt+V / Ctrl+Alt+V / copyboard ocr"] --> Prep["ocr::prepare():<br/>luma8 -> автоинверсия тёмных -> upscale x2"]
+    Prep --> Tess["tesseract stdin stdout -l langs --psm 3"]
+    Tess --> Tidy["Очистка пробелов и добавление в буфер"]
+```
+
+---
+
+## Горячие клавиши и управление
+
+| Клавиши | Действие |
 |---|---|
-| Super+V | открыть / закрыть |
-| Super+Ctrl+V | настройки |
-| набор текста | поиск (по нескольким словам) |
-| ↑ ↓, PgUp/PgDn | выбор записи |
-| Enter, клик | вставить как скопировано |
-| Shift+Enter | вставить простым текстом, без оформления |
-| Ctrl+Enter, ПКМ | меню: вставить как… (Markdown → форматированный, без разметки, как есть, блоком кода, одной строкой, регистр; файлы — путями или именами; картинка — PNG-файлом или путём) |
-| Alt+1…9 | вставить N-ю запись |
-| Ctrl+C | только скопировать, не вставляя |
-| Del | удалить запись (с отменой) |
-| Ctrl+Shift+Del, кнопка «очистить» | очистить всё, кроме закреплённых (с отменой) |
-| Ctrl+Z | отменить удаление или правку |
-| Ctrl+E | изменить запись |
-| Ctrl+P | закрепить / открепить |
-| Ctrl+клик | выделить записи по одной |
-| Shift+клик, Shift+↑ ↓ | выделить промежуток |
-| Ctrl+A, Ctrl+Space | выделить все / текущую |
-| Enter при выделении | вставить выделенное одним куском; панель снизу — объединить, правка (регистр, пробелы, сортировка, без разметки…), закрепить, удалить |
-| Ctrl+H | найти и заменить (можно регулярками) |
-| ← →, Ctrl+Tab | вкладки: все / текст / картинки / файлы / закреплённые (стрелки — пока поиск пуст) |
-| Alt+V | текст с картинки: распознать (Tesseract) и вставить; тоже в меню ПКМ картинки |
-| Ctrl+Alt+V | текст с картинки — в буфер и сразу в правку; Ctrl+S сохраняет правку и обновляет буфер |
-| Ctrl+, | настройки |
-| Esc, клик мимо окна | снять выделение → очистить поиск → закрыть (клик мимо — сразу закрыть; отключается в настройках) |
+| `Super+V` | Открыть / закрыть окно (через `sxhkd`) |
+| `Super+Ctrl+V` | Открыть сразу окно настроек (через `sxhkd`) |
+| Набор текста | Мгновенный поиск по словам и `WM_CLASS` источника |
+| `Enter`, клик | Вставить как скопировано |
+| `Shift+Enter` | Вставить простым текстом (без HTML-оформления) |
+| `Ctrl+Enter`, `ПКМ` | Меню форматов вставки («Вставить как…») |
+| `Alt+1` … `Alt+9` | Быстро вставить N-ю запись из видимого списка |
+| `Ctrl+C` | Положить в буфер обмена без вставки и скрытия окна |
+| `↑` `↓`, `PgUp` / `PgDn` | Навигация по записям |
+| `←` `→`, `Ctrl+Tab` | Переключение вкладок (`Все` / `Текст` / `Картинки` / `Файлы` / `★`) |
+| `Ctrl+клик`, `Shift+клик`, `Shift+↑ ↓` | Множественное выделение записей |
+| `Ctrl+A`, `Ctrl+Space` | Выделить все / переключить выделение текущей записи |
+| `Enter` при выделении | Вставить все выделенные записи одним блоком |
+| `Ctrl+E` | Редактировать текст или список путей записи |
+| `Ctrl+H` | Найти и заменить (поддержка RegExp и учёта регистра) |
+| `Ctrl+P` | Закрепить / открепить запись |
+| `Del` | Удалить запись или выделенные (с отменой) |
+| `Ctrl+Shift+Del` | Очистить всю историю, кроме закреплённых |
+| `Ctrl+Z` | Отменить последнее удаление или правку |
+| `Alt+V` | Распознать текст с картинки (Tesseract OCR) и вставить |
+| `Ctrl+Alt+V` | Распознать текст с картинки, положить в буфер и открыть правку (`Ctrl+S` обновляет запись и буфер) |
+| `Ctrl+,` | Открыть / закрыть настройки |
+| `Esc` | Поэтапно: снять выделение → очистить поиск → закрыть окно |
 
-Все клавиши — во всплывающей шпаргалке: наведите курсор на «?» в шапке окна. Пояснения к кнопкам и настройкам появляются при наведении.
+> Подсказка по клавишам также доступна прямо в шапке окна по кнопке **`?`**.
 
-Карточка записи: тип показывает цветная полоска слева и значок у первой строки
-(лавандовый — текст, персиковый — картинка, зелёный — файлы; у выделенной записи — розовая полоска и галочка).
-Справа у карточки — колонка кнопок. По умолчанию в ней одна кнопка «⋮»: всё меню записи (как правая кнопка) —
-вставить как…, скопировать, изменить, закрепить, сохранить, удалить.
+---
 
-В настройках два раздела про карточки:
-- «Тип записи» — вид (полоска и значок, только полоска, только значок, плитка слева, ничего), где значок
-  (сверху у первой строки или в подписи), размер значка, ширина полоски, цвета типов;
-- «Кнопки» — какие кнопки вынести в колонку рядом с «⋮» (закрепить, изменить, вставить как…, удалить; «⋮» тоже
-  можно убрать), расположение кнопок — столбиком или в строку, показывать ли их только при наведении,
-  размер значков.
+## Команды CLI
 
-Окно можно перетаскивать мышью за шапку (пустое место вокруг названия). «Где открывать → Где оставили» —
-открывать там, куда его перетащили в последний раз.
-
-После выбора записи окно прячется, фокус возвращается в прежнее окно и copyboard нажимает Ctrl+V
-(в терминалах — Ctrl+Shift+V; список классов терминалов — в настройках).
-
-В терминал:
-- картинка вставляется через Ctrl+V — так её прикрепляют Claude Code, Codex и другие консольные агенты
-  (Ctrl+Shift+V терминала вставляет только текст);
-- файлы — путями через пробел, с кавычками там, где в пути пробелы или спецсимволы.
-
-Оба пункта отключаются в настройках, там же — анимации (удалённые записи уезжают вправо).
-
-## Команды
-
-```
-copyboard [toggle|show|settings|hide]   окно
-copyboard daemon                        демон без окна (автозапуск)
-copyboard list [-n 20]                  последние записи
-copyboard copy ID [-f md-rich]          положить запись в буфер в нужном формате
-copyboard ocr ID                        распознать текст картинки и положить в буфер
-copyboard clear [--all]                 очистить историю
-copyboard quit                          завершить демон
+```bash
+copyboard [toggle|show|settings|hide]   # управление окном (по умолчанию toggle)
+copyboard daemon [--then show]          # запуск фонового демона без окна
+copyboard list [-n 20]                  # вывести последние записи из SQLite
+copyboard copy <ID> [-f md-rich]        # положить запись в буфер в заданном формате
+copyboard ocr <ID>                      # распознать текст на картинке-записи в буфер
+copyboard clear [--all]                 # очистить историю (--all удаляет и закреплённые)
+copyboard quit                          # корректно завершить демон
 ```
 
-## Файлы
+<details>
+<summary><b>Доступные форматы для <code>copyboard copy ID -f &lt;FMT&gt;</code></b></summary>
 
-- настройки — `~/.config/copyboard/config.json` (меняются в окне «Настройки», применяются сразу);
-- история — `~/.local/share/copyboard/history.db` (SQLite);
-- картинки для вставки файлом — `~/.cache/copyboard/`;
-- модели распознавания текста — `~/.local/share/copyboard/tessdata/` (rus, eng из
-  [tessdata_best](https://github.com/tesseract-ocr/tessdata_best)) или системные `sudo pacman -S tesseract-data-rus tesseract-data-eng`.
-  Языки — в настройках («rus+eng»).
+| Идентификатор | Описание |
+|---|---|
+| `original` | Как скопировано (по умолчанию) |
+| `plain` | Простой текст без HTML |
+| `md-rich` | Markdown → форматированный `text/html` + `text/plain` |
+| `md-strip` | Markdown → чистый текст без разметки |
+| `md-raw` | Исходный Markdown как `text/plain` |
+| `code` | Обёрнуть в блок кода ```` ``` ... ``` ```` |
+| `oneline` | Склеить в одну строку |
+| `upper` / `lower` | Верхний / нижний регистр |
+| `paths` / `names` | Для файлов: пути построчно / только имена файлов |
+| `image-file` / `image-path` | Для картинок: URI временного PNG-файла / путь к нему |
 
-Копии из менеджеров паролей (формат `x-kde-passwordManagerHint`) и из программ, перечисленных
-в настройке «Не запоминать из программ», не сохраняются.
+</details>
+
+---
+
+## Сборка и настройка
+
+### Системные зависимости (Arch Linux)
+
+- **Rust** `1.92+` (edition `2024`)
+- **GTK4** `4.14+` (`gtk4`)
+- **Tesseract OCR** (опционально, для `Alt+V` / `copyboard ocr`):
+
+```bash
+sudo pacman -S gtk4 tesseract tesseract-data-rus tesseract-data-eng
+```
+
+> Вместо системных языковых пакетов можно положить файлы `*.traineddata` (например, из [tessdata_best](https://github.com/tesseract-ocr/tessdata_best)) в `~/.local/share/copyboard/tessdata/`.
+
+### Сборка из исходников
+
+```bash
+git clone https://github.com/NikitaLozinsky/clipq.git
+cd clipq
+cargo build --release
+```
+
+Собранный бинарник будет находиться в `target/release/copyboard`. При запуске новой версии команды `toggle` / `show` / `settings` автоматически перезапустят работающий демон свежим бинарником (`maybe_reexec`).
+
+### Интеграция с `bspwm` и `sxhkd`
+
+В `~/.config/bspwm/bspwmrc`:
+
+```sh
+copyboard daemon &
+```
+
+В `~/.config/sxhkd/sxhkdrc`:
+
+```sh
+super + v
+    copyboard toggle
+
+super + ctrl + v
+    copyboard settings
+```
+
+> В `bspwm` окно открывается с одноразовым правилом `state=floating sticky=on focus=on`, а опция «прятать при потере фокуса» по умолчанию отключена, чтобы окно не исчезало при `focus_follows_pointer` — вместо этого используется неблокирующий глобальный перехват кликов через `XInput2` (`hide_on_click_outside`).
+
+---
+
+## Файлы и структура проекта
+
+### Расположение пользовательских данных
+
+| Назначение | Путь |
+|---|---|
+| Настройки | `~/.config/copyboard/config.json` |
+| База истории (SQLite) | `~/.local/share/copyboard/history.db` |
+| Пользовательские модели OCR | `~/.local/share/copyboard/tessdata/` |
+| Кэш временных PNG и SVG-иконок | `~/.cache/copyboard/` |
+| IPC-сокет демона | `$XDG_RUNTIME_DIR/copyboard.sock` |
+
+При первом запуске каталоги прежнего имени `clipq` (`~/.config/clipq`, `~/.local/share/clipq`) переносятся автоматически.
+
+### Исходный код
+
+| Путь | Назначение |
+|---|---|
+| [`src/main.rs`](src/main.rs) | Разбор CLI (`clap`), запуск демона, миграция `clipq → copyboard` |
+| [`src/ipc.rs`](src/ipc.rs) | Клиент и сервер однострочного протокола через `UnixListener` |
+| [`src/store.rs`](src/store.rs) | SQLite-хранилище (`WAL`), дедупликация по хэшу, мягкое удаление |
+| [`src/clip.rs`](src/clip.rs) | Асинхронное чтение `gdk::Clipboard`, `ContentProvider`, миниатюры PNG |
+| [`src/fmt.rs`](src/fmt.rs) | Форматы вставки `PasteFmt`, массовые правки `EditOp`, `pulldown-cmark`, `regex` |
+| [`src/ocr.rs`](src/ocr.rs) | Подготовка изображения и распознавание через `tesseract` |
+| [`src/x11.rs`](src/x11.rs) | `x11rb`: активное окно, `WM_CLASS`, позиция курсора, `XTest`, `XInput2` |
+| [`src/config.rs`](src/config.rs) | Сериализация конфигурации с `#[serde(default)]` и миграцией настроек |
+| [`src/ui/mod.rs`](src/ui/mod.rs) | Главное окно, поиск, фильтры, карточки, выделение, тосты, шпаргалка |
+| [`src/ui/settings.rs`](src/ui/settings.rs) | Страница настроек внешнего вида, карточек и поведения |
+| [`src/ui/style.rs`](src/ui/style.rs) | Генерация динамического CSS на базе Catppuccin Mocha |
+| [`icons/`](icons/) | Встроенные символические SVG-иконки (`cb-*.svg`) |
