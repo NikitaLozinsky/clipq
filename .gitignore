@@ -2,8 +2,7 @@
 # настройки RustRover (кроме конфигураций запуска в .run/)
 /.idea/
 
-# вспомогательные файлы для ИИ-агентов
-CLAUDE.md
+# вспомогательные файлы для ИИ-агентов (в ветке master не хранятся; в dev — отслеживаются)
 AGENTS.md
 GEMINI.md
 .claude/
@@ -12,4 +11,5 @@ GEMINI.md
 .cursor/
 
 # Локальный кэш и состояние Graphify
-/graphify-out/
+/graphify-out/cache/
+/graphify-out/.graphify*
