@@ -53,7 +53,7 @@ enum Cmd {
         /// Номер записи из `copyboard list`
         id: i64,
         /// original, plain, md-rich, md-strip, md-raw, code, oneline, upper, lower,
-        /// paths, names, image-file, image-path
+        /// paths, names, image-file, image-path, image-link
         #[arg(short, long, default_value = "original")]
         format: String,
     },
@@ -85,6 +85,10 @@ fn migrate() {
 }
 
 fn main() -> glib::ExitCode {
+    // До запуска потоков и GTK. Для небольшого окна не нужен контекст GPU.
+    if std::env::var_os("GSK_RENDERER").is_none() && std::env::var_os("GDK_DISABLE").is_none() {
+        unsafe { std::env::set_var("GDK_DISABLE", "gl,vulkan") };
+    }
     migrate();
     let cli = Cli::parse();
     match cli.cmd.unwrap_or(Cmd::Toggle) {

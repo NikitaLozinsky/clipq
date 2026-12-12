@@ -66,6 +66,10 @@ window.copyboard .dim {{ background-color: rgba(0,0,0,{dim:.3}); border-radius: 
 
 window.copyboard label {{ color: {text}; }}
 window.copyboard .dimmed, window.copyboard .meta {{ color: {sub}; }}
+window.copyboard button.image-action {{
+  font-size: 0.85em; color: {accent}; background: {accent_sel}; padding: 3px 9px; min-height: 20px;
+}}
+window.copyboard button.image-action:hover {{ background: {hover}; color: {text}; }}
 window.copyboard .meta {{ font-size: 0.84em; }}
 window.copyboard .title {{ font-weight: 700; font-size: 1.12em; }}
 window.copyboard .section {{

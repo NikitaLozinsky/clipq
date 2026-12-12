@@ -10,3 +10,6 @@ GEMINI.md
 .gemini/
 .codex/
 .cursor/
+
+# Локальный кэш и состояние Graphify
+/graphify-out/

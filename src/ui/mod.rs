@@ -137,7 +137,8 @@ fn ago(ms: i64) -> String {
 /// Клавиши и приёмы для всплывающей шпаргалки «?».
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter, клик", "вставить"),
-    ("Shift+Enter", "вставить без оформления"),
+    ("Shift+Enter", "путь к картинке / текст без оформления"),
+    ("Alt+Enter", "ссылка на картинку в Markdown"),
     ("Ctrl+Enter, ПКМ", "вставить как… (форматы)"),
     ("Alt+1…9", "вставить N-ю запись"),
     ("Ctrl+клик", "выделить записи по одной"),
@@ -503,11 +504,7 @@ impl Ui {
             save_pending: Cell::new(false),
         });
 
-        let settings_page = settings::build(&ui);
-        ui.stack.add_named(&settings_page, Some("settings"));
-
         ui.apply_style();
-        ui.apply_wallpaper();
         ui.connect_signals(
             &clear_btn,
             &settings_btn,
@@ -527,7 +524,6 @@ impl Ui {
                 ui2.on_click_anywhere(&click);
             }
         });
-        ui.refresh();
         Ok(ui)
     }
 
@@ -604,6 +600,9 @@ impl Ui {
     // ---------------- показ и скрытие ----------------
 
     fn show(self: &Rc<Self>, page: &str) {
+        if page == "settings" && self.stack.child_by_name(page).is_none() {
+            self.stack.add_named(&settings::build(self), Some(page));
+        }
         if self.win.is_visible() {
             self.stack.set_visible_child_name(page);
             self.win.present();
@@ -626,6 +625,7 @@ impl Ui {
         self.scroll.vadjustment().set_value(0.0);
         self.place_window();
         self.was_active.set(false);
+        self.apply_wallpaper();
         self.win.present();
         self.search.grab_focus();
         // своя скруглённая рамка — рамку bspwm убрать
@@ -645,6 +645,7 @@ impl Ui {
 
     fn hide(&self) {
         self.win.set_visible(false);
+        self.wall.set_file(gio::File::NONE);
         self.stack.set_visible_child_name("list");
         self.was_active.set(false);
     }
@@ -767,7 +768,7 @@ impl Ui {
         let ui = self.clone();
         clear_btn.connect_clicked(move |_| ui.clear(false));
         let ui = self.clone();
-        settings_btn.connect_clicked(move |_| ui.stack.set_visible_child_name("settings"));
+        settings_btn.connect_clicked(move |_| ui.show("settings"));
 
         let ui = self.clone();
         self.list.set_filter_func(move |row| ui.row_visible(row));
@@ -967,7 +968,7 @@ impl Ui {
         let ui = self.clone();
         simple("replace", Box::new(move || ui.open_replace()));
         let ui = self.clone();
-        simple("settings", Box::new(move || ui.stack.set_visible_child_name("settings")));
+        simple("settings", Box::new(move || ui.show("settings")));
         let ui = self.clone();
         simple("quit", Box::new(move || ui.app.quit()));
     }
@@ -1019,7 +1020,13 @@ impl Ui {
                 } else if !self.checked.borrow().is_empty() {
                     self.paste_joined();
                 } else {
-                    self.activate_selected(if shift { PasteFmt::Plain } else { PasteFmt::Original });
+                    self.activate_selected(if alt {
+                        PasteFmt::ImageLink
+                    } else if shift {
+                        PasteFmt::Plain
+                    } else {
+                        PasteFmt::Original
+                    });
                 }
                 return stop;
             }
@@ -1096,7 +1103,7 @@ impl Ui {
                     self.search.grab_focus();
                 }),
                 Key::z => Some(self.do_undo()),
-                Key::comma => Some(self.stack.set_visible_child_name("settings")),
+                Key::comma => Some(self.show("settings")),
                 Key::h => Some(self.open_replace()),
                 Key::a if search_empty || !self.search.has_focus() => Some(self.check_all_visible()),
                 Key::c if self.search.selection_bounds().is_none() => {
@@ -1126,10 +1133,11 @@ impl Ui {
             self.textures.borrow_mut().retain(|id, _| ids.contains(id));
             self.checked.borrow_mut().retain(|id| ids.contains(id));
         }
-        *self.items.borrow_mut() = items.clone();
+        *self.items.borrow_mut() = items;
         self.list.remove_all();
         self.chips.borrow_mut().clear();
-        for it in &items {
+        let items = self.items.borrow();
+        for it in items.iter() {
             let row = self.build_row(it);
             self.list.append(&row);
         }
@@ -1142,6 +1150,11 @@ impl Ui {
         });
         if restored.is_none() {
             self.select_first();
+        }
+        drop(items);
+        // После создания текстур сжатые миниатюры остаются только в SQLite.
+        for item in self.items.borrow_mut().iter_mut() {
+            item.thumb = None;
         }
         self.sync_checked();
     }
@@ -1244,6 +1257,22 @@ impl Ui {
                 } else {
                     content.append(&label("Картинка", &["dimmed"]));
                 }
+                let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                for (title, shortcut, f) in [
+                    ("Путь", "Shift+Enter", PasteFmt::ImagePath),
+                    ("Ссылка", "Alt+Enter", PasteFmt::ImageLink),
+                ] {
+                    let button = gtk4::Button::with_label(title);
+                    if cfg.width >= 500 {
+                        button.set_label(&format!("{title}  {shortcut}"));
+                    }
+                    button.add_css_class("image-action");
+                    button.set_tooltip_text(Some(f.label()));
+                    button.set_action_name(Some("win.paste-as"));
+                    button.set_action_target_value(Some(&format!("{id}|{}", f.id()).to_variant()));
+                    actions.append(&button);
+                }
+                content.append(&actions);
                 detail = format!("{}×{} · {}", it.width, it.height, fmt::human_size(it.size));
             }
             Kind::Files => {
@@ -1829,6 +1858,19 @@ impl Ui {
     /// Положить запись в буфер в нужном формате и (если надо) вставить.
     fn paste_item(self: &Rc<Self>, id: i64, f: PasteFmt, paste: bool) {
         let Some(it) = self.item(id) else { return };
+        let f = if it.kind == Kind::Image {
+            let cfg = self.cfg.borrow();
+            let path = paste && !cfg.terminal_image_ctrl_v && cfg.is_terminal(&self.prev_class.borrow());
+            match f {
+                PasteFmt::Plain => PasteFmt::ImagePath,
+                PasteFmt::Original if path => PasteFmt::ImagePath,
+                _ => f,
+            }
+        } else if f == PasteFmt::ImageLink {
+            return;
+        } else {
+            f
+        };
         if !self.copy_item(&it, f, paste) {
             return;
         }
@@ -1836,7 +1878,7 @@ impl Ui {
             let _ = self.store.touch(id);
             self.dirty.set(true);
         }
-        self.finish(paste, it.kind);
+        self.finish(paste, it.kind == Kind::Image && f == PasteFmt::Original);
     }
 
     /// Положить запись в буфер, окно не трогать. `paste` — сейчас будет вставка в прежнее окно.
@@ -1872,7 +1914,11 @@ impl Ui {
             },
             Kind::Image => match self.store.image(id) {
                 Ok(Some(png)) => match f {
-                    PasteFmt::ImageFile | PasteFmt::ImagePath => match save_png(id, &png) {
+                    PasteFmt::ImageFile | PasteFmt::ImagePath | PasteFmt::ImageLink => match save_png(&png) {
+                        Ok(path) if f == PasteFmt::ImageLink => {
+                            let link = format!("[Скриншот]({})", store::path_to_uri(&path));
+                            Some(clip::provider_text(&link, None))
+                        }
                         Ok(path) if f == PasteFmt::ImagePath => Some(clip::provider_text(&path, None)),
                         Ok(path) => Some(clip::provider_files(&[store::path_to_uri(&path)])),
                         Err(e) => {
@@ -1880,6 +1926,9 @@ impl Ui {
                             None
                         }
                     },
+                    _ if to_terminal => Some(gdk::ContentProvider::for_bytes(
+                        "image/png", &glib::Bytes::from_owned(png),
+                    )),
                     _ => clip::provider_image(png).ok(),
                 },
                 _ => None,
@@ -1894,16 +1943,16 @@ impl Ui {
         true
     }
 
-    fn finish(&self, paste: bool, kind: Kind) {
+    fn finish(&self, paste: bool, image: bool) {
         let target = self.prev_window.get();
-        let (terminal, image_ctrl_v, auto) = {
+        let (terminal, auto) = {
             let c = self.cfg.borrow();
-            (c.is_terminal(&self.prev_class.borrow()), c.terminal_image_ctrl_v, c.auto_paste)
+            (c.is_terminal(&self.prev_class.borrow()), c.auto_paste)
         };
         self.hide();
         if paste && auto {
             // текст в терминал — Ctrl+Shift+V; картинку консольные агенты берут по Ctrl+V
-            let shift = terminal && !(kind == Kind::Image && image_ctrl_v);
+            let shift = terminal && !image;
             x11::paste_into(target, shift);
         }
     }
@@ -1941,7 +1990,7 @@ impl Ui {
             clip::provider_text(&texts.join(&self.cfg.borrow().separator()), None)
         };
         if self.set_clipboard(&provider) {
-            self.finish(true, Kind::Text);
+            self.finish(true, false);
         }
     }
 
@@ -2349,13 +2398,69 @@ impl Ui {
     }
 }
 
-/// Картинку — во временный файл ~/.cache/copyboard/clip-<id>.png.
-fn save_png(id: i64, png: &[u8]) -> Result<String> {
-    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("copyboard");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("clip-{id}.png"));
-    std::fs::write(&path, png)?;
-    Ok(path.to_string_lossy().into_owned())
+fn save_png(png: &[u8]) -> Result<String> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Нет домашнего каталога"))?;
+    let path = screenshot(&home.join("Screenshots"), png)?;
+    path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("Путь не в UTF-8"))
+}
+
+fn screenshot(dir: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf> {
+    use std::fs;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::create_dir_all(dir)?;
+    // Flameshot уже сохранил снимок. Сравниваем содержимое, а не время создания.
+    let mut buffer = [0; 65536];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            && entry.metadata().is_ok_and(|m| m.is_file() && m.len() == png.len() as u64)
+            && let Ok(mut file) = fs::File::open(&path)
+            && png.chunks(buffer.len()).all(|chunk| {
+                let buf = &mut buffer[..chunk.len()];
+                file.read_exact(buf).is_ok() && buf == chunk
+            })
+        {
+            return Ok(path);
+        }
+    }
+    let now = store::now();
+    for n in 0..100 {
+        let path = dir.join(format!("copyboard-{}.png", now + n));
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(png) {
+                    let _ = fs::remove_file(path);
+                    return Err(e.into());
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("Не удалось подобрать имя PNG")
+}
+
+#[test]
+fn screenshot_reuses_only_identical_files() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("copyboard-{}-{}", std::process::id(), store::now()));
+    std::fs::create_dir(&dir)?;
+    let original = dir.join("первый снимок.png");
+    std::fs::write(&original, b"abc")?;
+    assert_eq!(screenshot(&dir, b"abc")?, original);
+    let other = screenshot(&dir, b"xyz")?;
+    assert_ne!(original, other);
+    assert_eq!(screenshot(&dir, b"xyz")?, other);
+    assert_eq!(std::fs::read(original)?, b"abc");
+    let mut large = vec![0; 70_000];
+    let first = screenshot(&dir, &large)?;
+    large[69_999] = 1;
+    assert_ne!(screenshot(&dir, &large)?, first);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 /// Что сделать с распознанным текстом картинки.
