@@ -30,6 +30,7 @@ pub enum PasteFmt {
     ImageFile,
     /// Картинка: сохранить в файл и вставить путь.
     ImagePath,
+    ImageLink,
 }
 
 impl PasteFmt {
@@ -48,6 +49,7 @@ impl PasteFmt {
             PasteFmt::Names => "names",
             PasteFmt::ImageFile => "image-file",
             PasteFmt::ImagePath => "image-path",
+            PasteFmt::ImageLink => "image-link",
         }
     }
 
@@ -55,9 +57,9 @@ impl PasteFmt {
         Self::all().into_iter().find(|f| f.id() == s)
     }
 
-    fn all() -> [PasteFmt; 13] {
+    fn all() -> [PasteFmt; 14] {
         use PasteFmt::*;
-        [Original, Plain, MdRich, MdStrip, MdRaw, CodeBlock, OneLine, Upper, Lower, Paths, Names, ImageFile, ImagePath]
+        [Original, Plain, MdRich, MdStrip, MdRaw, CodeBlock, OneLine, Upper, Lower, Paths, Names, ImageFile, ImagePath, ImageLink]
     }
 
     pub fn label(self) -> &'static str {
@@ -74,7 +76,8 @@ impl PasteFmt {
             PasteFmt::Paths => "Пути текстом",
             PasteFmt::Names => "Только имена файлов",
             PasteFmt::ImageFile => "Как файл PNG",
-            PasteFmt::ImagePath => "Путь к файлу PNG",
+            PasteFmt::ImagePath => "Путь к PNG (Shift+Enter)",
+            PasteFmt::ImageLink => "Ссылка Markdown (Alt+Enter)",
         }
     }
 
@@ -90,7 +93,7 @@ impl PasteFmt {
                 v.extend([MdRich, MdStrip, MdRaw, CodeBlock, OneLine, Upper, Lower]);
                 v
             }
-            Kind::Image => vec![Original, ImageFile, ImagePath],
+            Kind::Image => vec![Original, ImagePath, ImageLink, ImageFile],
             Kind::Files => vec![Original, Paths, Names],
         }
     }

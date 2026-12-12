@@ -129,12 +129,15 @@ impl X {
     }
 
     /// Нажать Ctrl+V (или Ctrl+Shift+V для терминалов) в окне с фокусом.
-    pub fn send_paste(&self, shift: bool) -> Result<()> {
+    fn send_paste(&self, target: u32, shift: bool) -> Result<()> {
         // shift: Ctrl+Shift+V (вставка текста в терминалах), иначе Ctrl+V
         // ждём, пока пользователь отпустит Super/Shift/Ctrl (до 1 с)
         let start = Instant::now();
         while self.modifiers_held() && start.elapsed() < Duration::from_millis(1000) {
             std::thread::sleep(Duration::from_millis(15));
+        }
+        if self.modifiers_held() || self.active_window() != Some(target) {
+            return Ok(());
         }
         let ctrl = self.keycode(0xffe3, 37); // Control_L
         let shft = self.keycode(0xffe1, 50); // Shift_L
@@ -159,21 +162,20 @@ impl X {
 
 /// Вернуть фокус окну `target` и вставить. Выполняется в отдельном потоке.
 pub fn paste_into(target: Option<u32>, shift: bool) {
+    let Some(w) = target else { return };
     std::thread::spawn(move || {
         let Ok(x) = X::connect() else { return };
         // окно copyboard успевает скрыться, фокус возвращается
         std::thread::sleep(Duration::from_millis(60));
-        if let Some(w) = target {
-            if x.active_window() != Some(w) {
-                let _ = x.activate(w);
-            }
-            let start = Instant::now();
-            while x.active_window() != Some(w) && start.elapsed() < Duration::from_millis(400) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+        if x.active_window() != Some(w) {
+            let _ = x.activate(w);
+        }
+        let start = Instant::now();
+        while x.active_window() != Some(w) && start.elapsed() < Duration::from_millis(400) {
+            std::thread::sleep(Duration::from_millis(10));
         }
         std::thread::sleep(Duration::from_millis(40));
-        let _ = x.send_paste(shift);
+        let _ = x.send_paste(w, shift);
     });
 }
 

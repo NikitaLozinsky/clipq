@@ -538,7 +538,7 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
     ));
     body.append(&row(
         "Картинки в терминал через Ctrl+V",
-        Some("Claude Code, Codex и другие консольные агенты прикрепляют картинку из буфера по Ctrl+V; Ctrl+Shift+V терминала умеет только текст"),
+        Some("Включено — прикреплять PNG в Codex и Claude Code. Выключено — вставлять путь к PNG в ~/Screenshots через Ctrl+Shift+V"),
         &switch(ui, |c| c.terminal_image_ctrl_v, |c, v| c.terminal_image_ctrl_v = v, Apply::Nothing),
     ));
     body.append(&row(
