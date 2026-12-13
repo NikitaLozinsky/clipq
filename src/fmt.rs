@@ -342,20 +342,24 @@ fn capitalize_words(text: &str) -> String {
     out
 }
 
-/// Найти и заменить. Возвращает новый текст и число замен.
-pub fn replace(text: &str, find: &str, with: &str, regex: bool, case: bool) -> Result<(String, usize), String> {
-    if find.is_empty() {
-        return Ok((text.to_string(), 0));
-    }
+/// Скомпилировать выражение один раз для всей выборки.
+pub fn replacement(
+    find: &str, with: &str, regex: bool, case: bool,
+) -> Result<impl Fn(&str) -> (String, usize), String> {
     let pat = if regex { find.to_string() } else { regex::escape(find) };
     let re = regex::RegexBuilder::new(&pat)
         .case_insensitive(!case)
         .multi_line(true)
         .build()
         .map_err(|e| e.to_string())?;
-    let n = re.find_iter(text).count();
-    let out = if regex { re.replace_all(text, with) } else { re.replace_all(text, regex::NoExpand(with)) };
-    Ok((out.into_owned(), n))
+    Ok(move |text: &str| {
+        if find.is_empty() {
+            return (text.to_owned(), 0);
+        }
+        let n = re.find_iter(text).count();
+        let out = if regex { re.replace_all(text, with) } else { re.replace_all(text, regex::NoExpand(with)) };
+        (out.into_owned(), n)
+    })
 }
 
 /// «12 КБ», «3,4 МБ».
@@ -417,8 +421,9 @@ mod tests {
 
     #[test]
     fn replace_plain_and_regex() {
-        assert_eq!(replace("a.b.c", ".", "-", false, true).unwrap(), ("a-b-c".into(), 2));
-        assert_eq!(replace("A1 a2", r"a(\d)", "<$1>", true, false).unwrap(), ("<1> <2>".into(), 2));
+        assert!(replacement("(", "", true, false).is_err());
+        assert_eq!(replacement(".", "-", false, true).unwrap()("a.b.c"), ("a-b-c".into(), 2));
+        assert_eq!(replacement(r"a(\d)", "<$1>", true, false).unwrap()("A1 a2"), ("<1> <2>".into(), 2));
     }
 
     #[test]

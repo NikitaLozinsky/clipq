@@ -38,11 +38,7 @@ enum Cmd {
         then: Option<String>,
     },
     /// Очистить историю (закреплённые остаются)
-    Clear {
-        /// Вместе с закреплёнными
-        #[arg(long)]
-        all: bool,
-    },
+    Clear,
     /// Напечатать последние записи
     List {
         #[arg(short, default_value_t = 20)]
@@ -110,13 +106,12 @@ fn main() -> glib::ExitCode {
             }
             glib::ExitCode::SUCCESS
         }
-        Cmd::Clear { all } => {
-            let cmd = if all { "clear-all" } else { "clear" };
-            if ipc::send(cmd).is_err()
-                && let Ok(store) = store::Store::open()
+        Cmd::Clear => {
+            if ipc::send("clear").is_err()
+                && let Err(e) = store::Store::open().and_then(|s| s.clear_permanently())
             {
-                let _ = store.clear(all);
-                let _ = store.purge_deleted();
+                eprintln!("copyboard: {e}");
+                return glib::ExitCode::FAILURE;
             }
             glib::ExitCode::SUCCESS
         }
