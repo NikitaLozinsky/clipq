@@ -37,6 +37,7 @@ pub fn recognize(png: &[u8], langs: &str) -> Result<String> {
         );
     };
 
+    let data = prepare(png)?;
     let mut cmd = Command::new("tesseract");
     // --psm 3 — автоматическая разметка страницы (колонки, абзацы)
     cmd.args(["stdin", "stdout", "-l", langs, "--psm", "3"])
@@ -55,7 +56,6 @@ pub fn recognize(png: &[u8], langs: &str) -> Result<String> {
     })?;
     // пишем из отдельного потока, чтобы большой PNG не упёрся в заполненный stdout
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("tesseract: нет stdin"))?;
-    let data = prepare(png).unwrap_or_else(|_| png.to_vec());
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(&data);
     });
@@ -71,8 +71,7 @@ pub fn recognize(png: &[u8], langs: &str) -> Result<String> {
 /// Подготовить картинку: серый цвет, светлый фон (тёмные темы инвертируются),
 /// мелкий текст — увеличить вдвое. LSTM-модели Tesseract так ошибаются заметно реже.
 fn prepare(png: &[u8]) -> Result<Vec<u8>> {
-    let img = image::load_from_memory(png)?;
-    let mut gray = img.to_luma8();
+    let mut gray = crate::clip::decode_png(png)?.into_luma8();
     let n = gray.pixels().len().max(1) as u64;
     let mean = gray.pixels().map(|p| p.0[0] as u64).sum::<u64>() / n;
     if mean < 128 {

@@ -90,9 +90,13 @@ window.copyboard button.tool, window.copyboard menubutton.tool > button {{
   background: transparent; min-width: 2.1em; min-height: 2.1em; padding: 0;
   border-radius: 99px; color: {sub}; font-weight: 700;
 }}
+window.copyboard .tool-divider {{ margin: 6px 5px; background: {edge}; min-width: 1px; }}
+window.copyboard .topbar button.tool.trash {{ color: {red}; }}
+window.copyboard .tool image {{ -gtk-icon-size: 18px; }}
 window.copyboard button.tool:hover, window.copyboard menubutton.tool > button:hover {{ background: {hover}; color: {text}; }}
 window.copyboard button.tool:checked, window.copyboard menubutton.tool > button:checked {{ background: {accent_sel}; color: {accent}; }}
 window.copyboard .tool image, window.copyboard .tool label {{ color: inherit; }}
+window.copyboard button.tool.keep-open:checked {{ background: {accent}; color: {on_accent}; }}
 window.copyboard button.tool.danger:hover {{ background: {red_soft}; color: {red}; }}
 
 /* поиск */

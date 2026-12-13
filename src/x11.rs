@@ -186,9 +186,13 @@ pub struct Click {
     pub pid: Option<u32>,
 }
 
-/// Следить за нажатиями мыши во всём сеансе (XInput2 raw events — без захвата мыши,
-/// другие программы получают клики как обычно). Каждое нажатие — в канал.
-pub fn watch_clicks(tx: async_channel::Sender<Click>) {
+pub enum DesktopEvent {
+    Click(Click),
+    Focus(u32, String),
+}
+
+/// Смена адресата вставки и клики вне окна без захвата мыши.
+pub fn watch_desktop(tx: async_channel::Sender<DesktopEvent>) {
     use x11rb::protocol::Event;
     use x11rb::protocol::xinput::{self, ConnectionExt as _};
     std::thread::spawn(move || {
@@ -204,8 +208,19 @@ pub fn watch_clicks(tx: async_channel::Sender<Click>) {
         if x.conn.xinput_xi_select_events(x.root, &[mask]).is_err() || x.conn.flush().is_err() {
             return;
         }
+        let active = x.atom("_NET_ACTIVE_WINDOW").unwrap_or(0);
+        let attrs = x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+            .event_mask(EventMask::PROPERTY_CHANGE);
+        let _ = x.conn.change_window_attributes(x.root, &attrs);
         let pid_atom = x.atom("_NET_WM_PID").unwrap_or(0);
         while let Ok(ev) = x.conn.wait_for_event() {
+            if let Event::PropertyNotify(p) = &ev
+                && p.atom == active
+                && let Some(w) = x.active_window()
+                && tx.send_blocking(DesktopEvent::Focus(w, x.wm_class(w))).is_err()
+            {
+                return;
+            }
             let Event::XinputRawButtonPress(e) = ev else { continue };
             // 1–3 — кнопки; 4–7 — колесо, его не считаем
             if !(1..=3).contains(&e.detail) {
@@ -224,7 +239,7 @@ pub fn watch_clicks(tx: async_channel::Sender<Click>) {
                     .and_then(|r| r.value32().and_then(|mut v| v.next()));
                 (x.wm_class(win), pid)
             };
-            if tx.send_blocking(Click { class, pid }).is_err() {
+            if tx.send_blocking(DesktopEvent::Click(Click { class, pid })).is_err() {
                 return;
             }
         }
