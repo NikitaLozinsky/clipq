@@ -147,6 +147,8 @@ pub struct Config {
     pub thumb_height: i32,
     /// Строка «когда · откуда · размер» под записью.
     pub show_meta: bool,
+    /// Показывать под снимком «Ссылка» вместо «Текст».
+    pub image_link_button: bool,
     /// Анимации (удаление записей уезжает вправо).
     pub animations: bool,
     /// Как показывать тип записи.
@@ -240,6 +242,7 @@ impl Default for Config {
             preview_lines: 4,
             thumb_height: 150,
             show_meta: true,
+            image_link_button: false,
             animations: true,
             kind_style: KindStyle::StripeIcon,
             // Catppuccin Mocha: lavender, peach, green

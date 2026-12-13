@@ -442,6 +442,11 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
 
     // --- карточки: кнопки ---
     body.append(&section("Карточки: кнопки"));
+    body.append(&row(
+        "«Ссылка» вместо «Текст» под картинкой",
+        Some("По умолчанию кнопка распознаёт и вставляет текст. Alt+V и Alt+Enter доступны в обоих режимах."),
+        &switch(ui, |c| c.image_link_button, |c, v| c.image_link_button = v, Apply::List),
+    ));
     // какие кнопки вынести в колонку — переключатели со значками; остальное — в меню «⋮»
     let btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     let toggles: [(&str, &str, fn(&Config) -> bool, fn(&mut Config, bool)); 5] = [
