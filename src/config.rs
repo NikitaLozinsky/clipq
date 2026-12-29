@@ -209,7 +209,9 @@ pub struct Config {
     pub join_separator: String,
     /// Языки распознавания текста на картинках (Tesseract), через «+».
     pub ocr_langs: String,
-    /// Картинку в терминал вставлять через Ctrl+V: так её прикрепляют ИИ-агенты (Claude Code, Codex).
+    /// Переводить Ctrl+V в текстовую вставку для скопированных файлов.
+    pub terminal_file_ctrl_v: bool,
+    /// Прикреплять PNG через Ctrl+V в терминальных агентах.
     pub terminal_image_ctrl_v: bool,
     /// Файлы в терминал — путями через пробел, в кавычках, где нужно.
     pub terminal_quote_paths: bool,
@@ -277,6 +279,7 @@ impl Default for Config {
             move_used_to_top: true,
             join_separator: "\\n".into(),
             ocr_langs: "rus+eng".into(),
+            terminal_file_ctrl_v: true,
             terminal_image_ctrl_v: true,
             terminal_quote_paths: true,
             terminal_classes: [
@@ -295,6 +298,23 @@ impl Default for Config {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigError {
+    Read,
+    Invalid,
+    Write,
+}
+
+impl ConfigError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Read => "Нет доступа к config.json. Захват и автосохранение отключены.",
+            Self::Invalid => "Исправьте JSON в config.json. Захват и автосохранение отключены.",
+            Self::Write => "Настройки не сохранены. Проверьте доступ к каталогу и повторите запись.",
+        }
+    }
+}
+
 impl Config {
     pub fn dir() -> PathBuf {
         dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("copyboard")
@@ -304,13 +324,21 @@ impl Config {
         Self::dir().join("config.json")
     }
 
-    pub fn load() -> Self {
-        let mut c: Self = std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        c.migrate();
-        c
+    pub fn load() -> Result<Self, ConfigError> {
+        Self::read_at(&Self::path())
+    }
+
+    fn read_at(path: &std::path::Path) -> Result<Self, ConfigError> {
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                return Ok(Self::default());
+            }
+            Err(_) => return Err(ConfigError::Read),
+        };
+        let mut cfg: Self = serde_json::from_slice(&data).map_err(|_| ConfigError::Invalid)?;
+        cfg.migrate();
+        Ok(cfg)
     }
 
     /// Перенос прежних мест кнопок: «в колонке справа» → кнопка в колонке.
@@ -327,15 +355,22 @@ impl Config {
         }
     }
 
-    pub fn save(&self) {
-        let _ = std::fs::create_dir_all(Self::dir());
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            // через временный файл, чтобы не оставить обрезанный конфиг
-            let tmp = Self::dir().join("config.json.tmp");
-            if std::fs::write(&tmp, s).is_ok() {
-                let _ = std::fs::rename(&tmp, Self::path());
-            }
+    pub fn save(&self) -> Result<(), ConfigError> {
+        self.write_at(&Self::path())
+    }
+
+    fn write_at(&self, path: &std::path::Path) -> Result<(), ConfigError> {
+        use gtk4::glib;
+        // Файл мог повредиться и после запуска демона.
+        Self::read_at(path)?;
+        if path.is_symlink() {
+            return Err(ConfigError::Write);
         }
+        let data = serde_json::to_vec_pretty(self).map_err(|_| ConfigError::Write)?;
+        let dir = path.parent().ok_or(ConfigError::Write)?;
+        std::fs::create_dir_all(dir).map_err(|_| ConfigError::Write)?;
+        glib::file_set_contents_full(path, &data, glib::FileSetContentsFlags::CONSISTENT, 0o600)
+            .map_err(|_| ConfigError::Write)
     }
 
     /// Разделитель с раскрытыми \n и \t.
@@ -355,6 +390,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_recovery() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("cb-cfg-{}-{}", std::process::id(), crate::store::now()));
+        let path = dir.join("config.json");
+        let mut cfg = Config::read_at(&path).unwrap();
+        cfg.width = 731;
+        cfg.write_at(&path).unwrap();
+        assert_eq!(Config::read_at(&path).unwrap().width, 731);
+        fs::write(&path, b"{broken").unwrap();
+        assert_eq!(cfg.write_at(&path), Err(ConfigError::Invalid));
+        assert_eq!(fs::read(&path).unwrap(), b"{broken");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(Config::read_at(&path), Err(ConfigError::Read)));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn migrate_old_buttons() {

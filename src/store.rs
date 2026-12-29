@@ -45,8 +45,29 @@ pub struct Item {
     pub source: String,
     pub created: i64,
     pub pinned: bool,
-    /// Текст для поиска в нижнем регистре.
-    pub search_key: String,
+}
+
+/// Слова запроса — буквальные подстроки, в том числе внутри слов и путей.
+#[derive(Default)]
+pub struct Search(Vec<Result<regex::Regex, String>>);
+
+impl Search {
+    pub fn new(query: &str) -> Self {
+        Self(query.split_whitespace().map(|word| {
+            regex::RegexBuilder::new(&regex::escape(word))
+                .case_insensitive(true)
+                .build()
+                .map_err(|_| word.to_lowercase())
+        }).collect())
+    }
+
+    pub fn matches(&self, item: &Item) -> bool {
+        self.0.iter().all(|term| match term {
+            Ok(re) => re.is_match(&item.source) || re.is_match(&item.text),
+            // Очень длинное слово может превысить лимит компилятора regex.
+            Err(word) => item.source.to_lowercase().contains(word) || item.text.to_lowercase().contains(word),
+        })
+    }
 }
 
 /// Новая запись перед сохранением.
@@ -54,6 +75,12 @@ pub enum NewItem {
     Text { text: String, html: Option<String> },
     Image { png: Vec<u8>, thumb: Vec<u8>, width: i64, height: i64 },
     Files { uris: Vec<String> },
+}
+
+pub struct Summary {
+    pub id: i64,
+    pub pinned: bool,
+    pub preview: String,
 }
 
 pub struct Store {
@@ -87,7 +114,7 @@ pub fn uri_to_path(uri: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(v) = u8::from_str_radix(&rest[i + 1..i + 3], 16)
+            && let Ok(v) = u8::from_str_radix(rest.get(i + 1..i + 3).unwrap_or(""), 16)
         {
             out.push(v);
             i += 3;
@@ -132,13 +159,18 @@ impl Store {
     }
 
     pub(crate) fn open_at(path: PathBuf) -> Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 3000;
-             CREATE TABLE IF NOT EXISTS items (
-                 id      INTEGER PRIMARY KEY,
+            "PRAGMA busy_timeout = 3000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;",
+        )?;
+        Self::migrate(&mut db)?;
+        Ok(Self { db })
+    }
+
+    const SCHEMA: &str = "CREATE TABLE items (
+                 id      INTEGER PRIMARY KEY AUTOINCREMENT,
                  kind    INTEGER NOT NULL,
                  text    TEXT NOT NULL DEFAULT '',
                  html    TEXT,
@@ -153,15 +185,43 @@ impl Store {
                  created INTEGER NOT NULL,
                  pinned  INTEGER NOT NULL DEFAULT 0,
                  deleted INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE INDEX IF NOT EXISTS items_hash ON items(hash);
-             CREATE INDEX IF NOT EXISTS items_created ON items(created);",
+             );";
+
+    fn migrate(db: &mut Connection) -> Result<()> {
+        let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        if version(db)? == 1 {
+            return Ok(());
+        }
+        // Второй клиент мог завершить перенос, пока мы ждали блокировку.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        match version(&tx)? {
+            1 => return Ok(()),
+            0 => {}
+            v => anyhow::bail!("Неизвестная версия базы истории: {v}"),
+        }
+        let legacy = tx.table_exists(None, "items")?;
+        if legacy {
+            tx.execute_batch("ALTER TABLE items RENAME TO items_v0")?;
+        }
+        tx.execute_batch(Self::SCHEMA)?;
+        if legacy {
+            tx.execute_batch(
+                "INSERT INTO items SELECT id, kind, text, html, uris, image, thumb, width, height,
+                 size, hash, source, created, pinned, deleted FROM items_v0;
+                 DROP TABLE items_v0;",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX items_hash ON items(hash);
+             CREATE INDEX items_created ON items(created);
+             PRAGMA user_version = 1;",
         )?;
-        Ok(Self { db })
+        tx.commit()?;
+        Ok(())
     }
 
     /// Добавить запись. Если такая уже есть — поднять её наверх. Возвращает id.
-    pub fn add(&self, item: NewItem, source: &str) -> Result<i64> {
+    fn add(&self, item: NewItem, source: &str) -> Result<i64> {
         let (kind, hash) = match &item {
             NewItem::Text { text, .. } => (Kind::Text, content_hash(Kind::Text, &[text.as_bytes()])),
             NewItem::Image { png, .. } => (Kind::Image, content_hash(Kind::Image, &[png])),
@@ -178,16 +238,15 @@ impl Store {
             )
             .optional()?;
         if let Some(id) = existing {
+            let html = match &item {
+                NewItem::Text { html, .. } => html.as_deref(),
+                _ => None,
+            };
             self.db.execute(
-                "UPDATE items SET created = ?1, source = CASE WHEN ?2 = '' THEN source ELSE ?2 END
-                 WHERE id = ?3",
-                params![now(), source, id],
+                "UPDATE items SET created = ?1, source = CASE WHEN ?2 = '' THEN source ELSE ?2 END,
+                 html = ?3 WHERE id = ?4",
+                params![now(), source, html, id],
             )?;
-            // HTML мог появиться у того же текста
-            if let NewItem::Text { html: Some(html), .. } = &item {
-                self.db
-                    .execute("UPDATE items SET html = ?1 WHERE id = ?2", params![html, id])?;
-            }
             return Ok(id);
         }
         match item {
@@ -217,31 +276,57 @@ impl Store {
         Ok(self.db.last_insert_rowid())
     }
 
-    /// Удалить лишнее сверх лимита (закреплённые не трогаются).
-    pub fn trim(&self, max_items: usize) -> Result<()> {
-        self.db.execute(
-            "DELETE FROM items WHERE pinned = 0 AND deleted = 0 AND id NOT IN (
+    /// Вставка и удаление лишних записей фиксируются вместе. Возвращает ID и число удалённых.
+    pub fn add_limited(&self, item: NewItem, source: &str, limit: usize) -> Result<(i64, usize)> {
+        anyhow::ensure!(limit > 0, "Нулевой лимит истории");
+        let tx = self.db.unchecked_transaction()?;
+        let id = self.add(item, source)?;
+        // При совпадении времени или переводе часов сохраняем только что добавленную запись.
+        let removed = tx.execute(
+            "DELETE FROM items WHERE id IN (
                  SELECT id FROM items WHERE pinned = 0 AND deleted = 0
-                 ORDER BY created DESC LIMIT ?1)",
-            params![max_items as i64],
+                 ORDER BY (id = ?1) DESC, created DESC, id DESC LIMIT -1 OFFSET ?2)",
+            params![id, i64::try_from(limit)?],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok((id, removed))
+    }
+
+    pub fn summaries(&self, limit: usize) -> Result<Vec<Summary>> {
+        let mut st = self.db.prepare(
+            "SELECT id, pinned, kind, text, width, height FROM items
+             WHERE deleted = 0 ORDER BY pinned DESC, created DESC, id ASC LIMIT ?1",
+        )?;
+        let rows = st.query_map([i64::try_from(limit)?], |r| {
+            let preview = match Kind::from_i64(r.get(2)?) {
+                Kind::Image => format!("[картинка {}×{}]", r.get::<_, i64>(4)?, r.get::<_, i64>(5)?),
+                _ => crate::fmt::one_line(r.get_ref(3)?.as_str()?).chars().take(100).collect(),
+            };
+            Ok(Summary { id: r.get(0)?, pinned: r.get(1)?, preview })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn list(&self, pinned_on_top: bool) -> Result<Vec<Item>> {
+        self.select(pinned_on_top, None)
+    }
+
+    pub fn get(&self, id: i64) -> Result<Option<Item>> {
+        Ok(self.select(false, Some(id))?.pop())
+    }
+
+    fn select(&self, pinned_on_top: bool, id: Option<i64>) -> Result<Vec<Item>> {
+        let filter = if id.is_some() { " AND id = ?1" } else { "" };
         let order = if pinned_on_top { "pinned DESC, created DESC" } else { "created DESC" };
         let mut st = self.db.prepare(&format!(
             "SELECT id, kind, text, html, uris, thumb, width, height, size, source, created, pinned
-             FROM items WHERE deleted = 0 ORDER BY {order}"
+             FROM items WHERE deleted = 0{filter} ORDER BY {order}"
         ))?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map(rusqlite::params_from_iter(id), |r| {
             let kind = Kind::from_i64(r.get(1)?);
             let text: String = r.get(2)?;
             let uris: String = r.get(4)?;
             let source: String = r.get(9)?;
-            let mut key: String = text.chars().take(20_000).collect::<String>().to_lowercase();
-            key.push('\n');
-            key.push_str(&source.to_lowercase());
             Ok(Item {
                 id: r.get(0)?,
                 kind,
@@ -255,7 +340,6 @@ impl Store {
                 source,
                 created: r.get(10)?,
                 pinned: r.get::<_, i64>(11)? != 0,
-                search_key: key,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -474,5 +558,170 @@ fn pinned_items_require_unpinning_before_delete() -> Result<()> {
     store.set_pinned(&[id], false)?;
     assert!(store.delete(&[id])?.is_some());
     assert!(store.list(false)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ids_survive_purge_and_reopen() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("copyboard-id-{}-{}.db", std::process::id(), now()));
+    let text = |s: &str| NewItem::Text { text: s.into(), html: None };
+    let first = {
+        let s = Store::open_at(path.clone())?;
+        let first = s.add(text("old"), "")?;
+        s.clear()?;
+        s.purge_deleted()?;
+        first
+    };
+    let s = Store::open_at(path.clone())?;
+    let next = s.add(text("new"), "")?;
+    let stale = s.set_text(first, "stale", None);
+    drop(s);
+    std::fs::remove_file(path)?;
+    assert!(next > first && stale.is_err());
+    Ok(())
+}
+
+#[test]
+fn migration_preserves_rows_and_rolls_back_on_error() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch(&Store::SCHEMA.replace(" AUTOINCREMENT", ""))?;
+    db.execute_batch(
+        "INSERT INTO items(id,kind,hash,created,image,thumb,pinned) VALUES(3,1,10,7,X'01',X'02',1);
+         INSERT INTO items(id,kind,hash,created,text,html,deleted) VALUES(42,0,11,8,'a','<b>a</b>',9);
+         CREATE INDEX items_hash ON items(hash);
+         CREATE TABLE conflict(x);
+         CREATE INDEX items_created ON conflict(x);",
+    )?;
+    assert!(Store::migrate(&mut db).is_err());
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?, 0);
+    assert_eq!(db.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i32>(0))?, 2);
+    db.execute_batch("DROP TABLE conflict")?;
+    Store::migrate(&mut db)?;
+    Store::migrate(&mut db)?;
+    let s = Store { db };
+    assert_eq!(s.image(3)?, Some(vec![1]));
+    let pin = s.get(3)?.unwrap();
+    assert!(pin.pinned && pin.thumb == Some(vec![2]));
+    assert!(s.get(42)?.is_none());
+    assert_eq!(s.undo(9)?, 1);
+    assert_eq!(s.get(42)?.unwrap().html.as_deref(), Some("<b>a</b>"));
+    s.clear_permanently()?;
+    assert!(s.add(NewItem::Text { text: "next".into(), html: None }, "")? > 42);
+    Ok(())
+}
+
+#[test]
+fn repeated_text_replaces_formatting() -> Result<()> {
+    let s = Store::open_at(":memory:".into())?;
+    let add = |html: Option<&str>, source| s.add(NewItem::Text {
+        text: "ссылка".into(), html: html.map(String::from),
+    }, source);
+    let id = add(Some("<a href='a'>ссылка</a>"), "browser")?;
+    s.set_pinned(&[id], true)?;
+    assert_eq!(add(None, "terminal")?, id);
+    let plain = s.get(id)?.unwrap();
+    assert!(plain.html.is_none() && plain.pinned && plain.source == "terminal");
+    let link = Some("<a href='b'>ссылка</a>");
+    assert_eq!(add(link, "editor")?, id);
+    let items = s.list(true)?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].html.as_deref(), link);
+    assert!(items[0].pinned && items[0].source == "editor");
+    Ok(())
+}
+
+#[test]
+fn summaries_limit_and_order() -> Result<()> {
+    let s = Store::open_at(":memory:".into())?;
+    let text = "Я🙂".repeat(60);
+    s.db.execute(
+        "INSERT INTO items(kind, text, hash, created, pinned, deleted, width, height) VALUES
+         (0, 'hidden', 1, 2, 1, 3, 0, 0),
+         (0, ?1, 2, 2, 0, 0, 0, 0),
+         (2, 'a' || char(10) || 'b', 3, 2, 0, 0, 0, 0),
+         (1, '', 4, 1, 1, 0, 12, 34)",
+        [&text],
+    )?;
+    assert!(s.summaries(0)?.is_empty());
+    let one = s.summaries(1)?;
+    assert_eq!(one.len(), 1);
+    assert!(one[0].pinned && one[0].preview == "[картинка 12×34]");
+    let rows = s.summaries(20)?;
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [4, 2, 3]);
+    assert_eq!(rows[1].preview, "Я🙂".repeat(50));
+    assert_eq!(rows[2].preview, "a b");
+    Ok(())
+}
+
+#[test]
+fn history_limit_is_atomic() -> Result<()> {
+    let s = Store::open_at(":memory:".into())?;
+    let add = |text: &str| s.add_limited(NewItem::Text { text: text.into(), html: None }, "test", 2);
+    let pin = add("pin")?.0;
+    s.set_pinned(&[pin], true)?;
+    let a = add("a")?.0;
+    let b = add("b")?.0;
+    assert_eq!(add("b")?, (b, 0));
+    assert_eq!(add("pin")?, (pin, 0));
+    s.db.execute_batch("CREATE TRIGGER refuse BEFORE DELETE ON items
+        BEGIN SELECT RAISE(ABORT, 'trim failed'); END;")?;
+    assert!(add("new").is_err());
+    assert_eq!(s.list(true)?.len(), 3);
+    assert!(s.get(pin)?.unwrap().pinned && s.get(a)?.is_some() && s.get(b)?.is_some());
+    s.db.execute_batch("DROP TRIGGER refuse; UPDATE items SET created=9999999999999;")?;
+    let (new, removed) = add("new")?;
+    assert_eq!(removed, 1);
+    assert!(s.get(new)?.is_some() && s.get(a)?.is_none() && s.get(pin)?.unwrap().pinned);
+    Ok(())
+}
+
+#[test]
+fn search_follows_history() -> Result<()> {
+    let s = Store::open_at(":memory:".into())?;
+    let text = "я".repeat(25_000) + "КодОшибки[42].Tail";
+    let id = s.add(NewItem::Text { text: text.clone(), html: None }, "Ghostty")?;
+    let query = Search::new("ОШИБКИ[42].ta HOST");
+    let found = || -> Result<bool> { Ok(s.list(false)?.iter().any(|it| query.matches(it))) };
+    assert!(found()?);
+    assert!(Search::new("яяКо").matches(&s.get(id)?.unwrap()));
+    assert!(!Search::new(".*").matches(&s.get(id)?.unwrap()));
+    s.set_text(id, "fixed", None)?;
+    assert!(!found()?);
+    s.edit_texts(&[(id, text, None)])?;
+    assert!(found()?);
+    let batch = s.delete(&[id])?.unwrap();
+    assert!(!found()?);
+    s.undo(batch)?;
+    assert!(found()?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "сравнение поиска в памяти и FTS5 на синтетических логах"]
+fn compare_log_search() -> Result<()> {
+    use std::time::Instant;
+    let s = Store::open_at(":memory:".into())?;
+    for i in 0..100 {
+        let text = format!("{i} {}{}", "INFO обработка строки\n".repeat(1800),
+            if i == 99 { "КодОшибкиЗапроса" } else { "" });
+        s.add(NewItem::Text { text, html: None }, "Ghostty")?;
+    }
+    let rows = s.list(false)?;
+    let start = Instant::now();
+    s.db.execute_batch("CREATE VIRTUAL TABLE logs USING fts5(text,source,tokenize='trigram');
+                         INSERT INTO logs SELECT text,source FROM items")?;
+    let build = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..20 {
+        let q = Search::new("ошибки");
+        assert_eq!(rows.iter().filter(|it| q.matches(it)).count(), 1);
+    }
+    let scan = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..20 {
+        assert_eq!(s.db.query_row("SELECT count(*) FROM logs WHERE logs MATCH 'ошибки'", [], |r| r.get::<_, i64>(0))?, 1);
+    }
+    eprintln!("FTS build {build:?}, scan x20 {scan:?}, FTS x20 {:?}", start.elapsed());
+    assert_eq!(s.db.query_row("SELECT count(*) FROM logs WHERE logs MATCH 'ош'", [], |r| r.get::<_, i64>(0))?, 0);
     Ok(())
 }

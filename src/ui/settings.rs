@@ -12,6 +12,7 @@ enum Apply {
     Style,
     Wallpaper,
     List,
+    Shortcuts,
     Nothing,
 }
 
@@ -26,6 +27,7 @@ fn changed(ui: &Rc<Ui>, what: Apply) {
             ui.apply_style();
             ui.rebuild_list();
         }
+        Apply::Shortcuts => ui.update_file_shortcut(),
         Apply::Nothing => {}
     }
     ui.save_cfg_later();
@@ -498,8 +500,8 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
     body.append(&section("Поведение"));
     body.append(&row(
         "Вставлять сразу",
-        Some("После выбора нажать Ctrl+V в прежнем окне (в терминалах — Ctrl+Shift+V)"),
-        &switch(ui, |c| c.auto_paste, |c, v| c.auto_paste = v, Apply::Nothing),
+        Some("При выключении только копировать и не перехватывать Ctrl+V для файлов"),
+        &switch(ui, |c| c.auto_paste, |c, v| c.auto_paste = v, Apply::Shortcuts),
     ));
     body.append(&row(
         "Прятать при клике мимо окна",
@@ -542,8 +544,13 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
         &entry(ui, |c| c.ocr_langs.clone(), |c, v| c.ocr_langs = v, Apply::Nothing),
     ));
     body.append(&row(
+        "Файлы в терминал через Ctrl+V",
+        Some("Вставлять пути из проводника. Отключите, если Ctrl+V нужен редактору в терминале."),
+        &switch(ui, |c| c.terminal_file_ctrl_v, |c, v| c.terminal_file_ctrl_v = v, Apply::Shortcuts),
+    ));
+    body.append(&row(
         "Картинки в терминал через Ctrl+V",
-        Some("Включено — прикреплять PNG в Codex и Claude Code. Выключено — вставлять путь к PNG в ~/Screenshots через Ctrl+Shift+V"),
+        Some("Включено — прикреплять PNG в Codex CLI и Antigravity. Выключено — вставлять путь к исходному PNG или к снимку в ~/Screenshots"),
         &switch(ui, |c| c.terminal_image_ctrl_v, |c, v| c.terminal_image_ctrl_v = v, Apply::Nothing),
     ));
     body.append(&row(
@@ -554,12 +561,12 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
     body.append(&row(
         "Терминалы",
         Some("Классы окон через запятую: вставка через Ctrl+Shift+V"),
-        &entry(ui, |c| c.terminal_classes.join(", "), |c, v| c.terminal_classes = list_from(&v), Apply::Nothing),
+        &entry(ui, |c| c.terminal_classes.join(", "), |c, v| c.terminal_classes = list_from(&v), Apply::Shortcuts),
     ));
     body.append(&row(
         "Не запоминать из программ",
         Some("Классы окон через запятую (менеджеры паролей и т.п.)"),
-        &entry(ui, |c| c.ignore_classes.join(", "), |c, v| c.ignore_classes = list_from(&v), Apply::Nothing),
+        &entry(ui, |c| c.ignore_classes.join(", "), |c, v| c.ignore_classes = list_from(&v), Apply::Shortcuts),
     ));
     let paths = gtk4::Label::new(Some(&format!(
         "Настройки: {}\nИстория: {}",
@@ -576,18 +583,8 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
     {
         let ui = ui.clone();
         reset.connect_clicked(move |_| {
-            *ui.cfg.borrow_mut() = Config::default();
-            ui.cfg.borrow().save();
-            ui.apply_wallpaper();
-            ui.apply_style();
-            ui.rebuild_list();
-            // перестроить страницу с новыми значениями
-            if let Some(old) = ui.stack.child_by_name("settings") {
-                ui.stack.remove(&old);
-            }
-            let fresh = build(&ui);
-            ui.stack.add_named(&fresh, Some("settings"));
-            ui.stack.set_visible_child_name("settings");
+            ui.replace_config(Config::default());
+            ui.save_config();
         });
     }
     page.upcast()

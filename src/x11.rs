@@ -1,7 +1,7 @@
 //! Прямые запросы к X11: активное окно, его класс, курсор, нажатие Ctrl+V через XTest.
 
 use anyhow::{Context, Result};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, KeyButMask,
@@ -23,6 +23,30 @@ impl X {
         let (conn, screen) = x11rb::connect(None).context("нет соединения с X")?;
         let root = conn.setup().roots[screen].root;
         Ok(Self { conn, root })
+    }
+
+    /// Отдельная очередь до первого копирования после паузы. GTK при запуске
+    /// сообщает changed также для прежнего содержимого CLIPBOARD.
+    pub fn next_copy() -> Result<Self> {
+        use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
+        let x = Self::connect()?;
+        x.conn.xfixes_query_version(2, 0)?.reply()?;
+        x.conn.xfixes_select_selection_input(
+            x.root, x.atom("CLIPBOARD")?, SelectionEventMask::SET_SELECTION_OWNER,
+        )?.check()?;
+        Ok(x)
+    }
+
+    pub fn copied(&self) -> Result<bool> {
+        self.conn.sync()?;
+        while let Some(event) = self.conn.poll_for_event()? {
+            if let x11rb::protocol::Event::XfixesSelectionNotify(e) = event
+                && e.owner != 0
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn atom(&self, name: &str) -> Result<u32> {
@@ -119,32 +143,62 @@ impl X {
         fallback
     }
 
-    fn modifiers_held(&self) -> bool {
-        let Ok(Ok(r)) = self.conn.query_pointer(self.root).map(|c| c.reply()) else {
-            return false;
-        };
-        let m = u16::from(r.mask);
-        let held = KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
-        m & u16::from(held) != 0
+    // Только в конкретном окне и только пока в буфере файлы.
+    pub fn file_shortcut(&self, window: u32, enable: bool) -> Result<()> {
+        use x11rb::protocol::xproto::{GrabMode, ModMask};
+        let v = self.keycode(0x76, 55);
+        for lock in [ModMask::default(), ModMask::LOCK, ModMask::M2, ModMask::LOCK | ModMask::M2] {
+            let mods = ModMask::CONTROL | lock;
+            if enable {
+                self.conn.grab_key(false, window, mods, v, GrabMode::ASYNC, GrabMode::ASYNC)?.check()?;
+            } else {
+                self.conn.ungrab_key(v, window, mods)?.check()?;
+            }
+        }
+        Ok(())
     }
 
-    /// Нажать Ctrl+V (или Ctrl+Shift+V для терминалов) в окне с фокусом.
-    fn send_paste(&self, target: u32, shift: bool) -> Result<()> {
-        // shift: Ctrl+Shift+V (вставка текста в терминалах), иначе Ctrl+V
-        // ждём, пока пользователь отпустит Super/Shift/Ctrl (до 1 с)
-        let start = Instant::now();
-        while self.modifiers_held() && start.elapsed() < Duration::from_millis(1000) {
-            std::thread::sleep(Duration::from_millis(15));
+    pub fn paste_ready(&self) -> Result<bool> {
+        let v = self.keycode(0x76, 55) as usize;
+        let keys = self.conn.query_keymap()?.reply()?.keys;
+        Ok(keys[v / 8] & (1 << (v % 8)) == 0 && !self.modifiers_held()?)
+    }
+
+    fn modifiers_held(&self) -> Result<bool> {
+        let m = u16::from(self.conn.query_pointer(self.root)?.reply()?.mask);
+        let held = KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
+        Ok(m & u16::from(held) != 0)
+    }
+
+    pub fn clipboard_owner(&self) -> Result<u32> {
+        Ok(self.conn.get_selection_owner(self.atom("CLIPBOARD")?)?.reply()?.owner)
+    }
+
+    // XTest направляет ввод в фокус X, который может отличаться от окна EWMH.
+    fn focused(&self, target: u32) -> Result<bool> {
+        let mut w = self.conn.get_input_focus()?.reply()?.focus;
+        while w > 1 && w != self.root {
+            if w == target {
+                return Ok(true);
+            }
+            w = self.conn.query_tree(w)?.reply()?.parent;
         }
-        if self.modifiers_held() || self.active_window() != Some(target) {
-            return Ok(());
-        }
+        Ok(false)
+    }
+
+    /// true — отправлено, false — условия изменились, Err — ошибка X11.
+    pub fn send_paste(&self, target: u32, shift: bool, owner: u32) -> Result<bool> {
         let ctrl = self.keycode(0xffe3, 37); // Control_L
         let shft = self.keycode(0xffe1, 50); // Shift_L
         let v = self.keycode(0x0076, 55); // v
         let mut keys = vec![ctrl];
         if shift {
             keys.push(shft);
+        }
+        if owner == 0 || !self.paste_ready()? || self.active_window() != Some(target)
+            || !self.focused(target)? || self.clipboard_owner()? != owner
+        {
+            return Ok(false);
         }
         for &k in &keys {
             self.conn.xtest_fake_input(KEY_PRESS, k, 0, self.root, 0, 0, 0)?;
@@ -156,27 +210,8 @@ impl X {
         }
         self.conn.flush()?;
         self.conn.sync()?;
-        Ok(())
+        Ok(true)
     }
-}
-
-/// Вернуть фокус окну `target` и вставить. Выполняется в отдельном потоке.
-pub fn paste_into(target: Option<u32>, shift: bool) {
-    let Some(w) = target else { return };
-    std::thread::spawn(move || {
-        let Ok(x) = X::connect() else { return };
-        // окно copyboard успевает скрыться, фокус возвращается
-        std::thread::sleep(Duration::from_millis(60));
-        if x.active_window() != Some(w) {
-            let _ = x.activate(w);
-        }
-        let start = Instant::now();
-        while x.active_window() != Some(w) && start.elapsed() < Duration::from_millis(400) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(40));
-        let _ = x.send_paste(w, shift);
-    });
 }
 
 /// Окно под курсором в момент клика: его WM_CLASS и PID (пустые, если не заданы).
@@ -189,24 +224,22 @@ pub struct Click {
 pub enum DesktopEvent {
     Click(Click),
     Focus(u32, String),
+    FilePaste(u32),
 }
 
 /// Смена адресата вставки и клики вне окна без захвата мыши.
-pub fn watch_desktop(tx: async_channel::Sender<DesktopEvent>) {
+pub fn watch_desktop(x: Arc<X>, tx: async_channel::Sender<DesktopEvent>) {
     use x11rb::protocol::Event;
     use x11rb::protocol::xinput::{self, ConnectionExt as _};
     std::thread::spawn(move || {
-        let Ok(x) = X::connect() else { return };
-        if x.conn.xinput_xi_query_version(2, 0).ok().and_then(|c| c.reply().ok()).is_none() {
-            eprintln!("copyboard: нет XInput2 — «прятать при клике мимо» не работает");
-            return;
-        }
         let mask = xinput::EventMask {
             deviceid: 1, // все основные устройства
             mask: vec![xinput::XIEventMask::RAW_BUTTON_PRESS],
         };
-        if x.conn.xinput_xi_select_events(x.root, &[mask]).is_err() || x.conn.flush().is_err() {
-            return;
+        if x.conn.xinput_xi_query_version(2, 0).ok().and_then(|c| c.reply().ok()).is_none()
+            || x.conn.xinput_xi_select_events(x.root, &[mask]).is_err()
+        {
+            eprintln!("copyboard: нет XInput2 — «прятать при клике мимо» не работает");
         }
         let active = x.atom("_NET_ACTIVE_WINDOW").unwrap_or(0);
         let attrs = x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
@@ -214,6 +247,14 @@ pub fn watch_desktop(tx: async_channel::Sender<DesktopEvent>) {
         let _ = x.conn.change_window_attributes(x.root, &attrs);
         let pid_atom = x.atom("_NET_WM_PID").unwrap_or(0);
         while let Ok(ev) = x.conn.wait_for_event() {
+            if let Event::KeyPress(key) = ev {
+                if key.detail == x.keycode(0x76, 55)
+                    && tx.send_blocking(DesktopEvent::FilePaste(key.event)).is_err()
+                {
+                    return;
+                }
+                continue;
+            }
             if let Event::PropertyNotify(p) = &ev
                 && p.atom == active
                 && let Some(w) = x.active_window()

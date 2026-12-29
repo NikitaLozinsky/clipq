@@ -1,166 +1,420 @@
-<div align="center">
+<a name="top"></a>
+<h1 align="center">Copyboard</h1>
+<p align="center">Search your X11 clipboard history and paste text, screenshots or files in the format you need.</p>
+<p align="center">История буфера X11 с поиском и выбором формата вставки для текста, снимков и файлов.</p>
+<p align="center"><i>Rust 2024 · GTK 4 · SQLite · bspwm · X11</i></p>
 
-# Copyboard
+<p align="center">
+  <a href="https://github.com/NikitaLozinsky/clipq/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/NikitaLozinsky/clipq?style=flat-square&amp;color=C69A54"></a>
+  <a href="https://github.com/NikitaLozinsky/clipq/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/NikitaLozinsky/clipq?style=flat-square&amp;color=C69A54"></a>
+</p>
+<p align="center">
+  <a href="Cargo.toml"><img alt="Rust 1.92+" src="https://img.shields.io/badge/Rust-1.92%2B-B65A35?style=flat-square"></a>
+  <a href="Cargo.toml"><img alt="GTK 4.14+" src="https://img.shields.io/badge/GTK-4.14%2B-467689?style=flat-square"></a>
+  <a href="src/store.rs"><img alt="SQLite bundled" src="https://img.shields.io/badge/SQLite-bundled-35645D?style=flat-square"></a>
+  <a href="src/x11.rs"><img alt="X11 and bspwm" src="https://img.shields.io/badge/X11-bspwm-725498?style=flat-square"></a>
+  <a href="#english"><img alt="English and Russian documentation" src="https://img.shields.io/badge/Docs-EN%20%2F%20RU-507360?style=flat-square"></a>
+</p>
 
-**История буфера обмена в духе `Win+V` для `bspwm` / `X11` на Rust и GTK4**
+<p align="center">
+  <a href="#english">English</a> · <a href="#files">File paste</a> · <a href="#architecture">Architecture</a> · <a href="#install">Installation</a><br>
+  <a href="#русский">Русский</a> · <a href="#файлы">Вставка файлов</a> · <a href="#архитектура">Архитектура</a> · <a href="#setup">Установка</a>
+</p>
+<p align="center"><img src="docs/screenshots/main.png" width="540" alt="Copyboard clipboard history and search / История и поиск Copyboard"></p>
 
-[![Rust](https://img.shields.io/badge/Rust-2024%20(1.92%2B)-orange?logo=rust&logoColor=white)](Cargo.toml)
-[![GTK4](https://img.shields.io/badge/GTK-4.14%2B-4a86cf?logo=gtk&logoColor=white)](Cargo.toml)
-[![SQLite](https://img.shields.io/badge/SQLite-bundled-003b57?logo=sqlite&logoColor=white)](Cargo.toml)
-[![X11 / bspwm](https://img.shields.io/badge/WM-bspwm%20%2F%20X11-ff99cc)](src/x11.rs)
-[![Version](https://img.shields.io/badge/version-0.5.0-b4befe)](Cargo.toml)
+## English
 
-Быстрый резидентный демон и компактное всплывающее окно с мгновенным поиском, вставкой Markdown → HTML, массовым редактированием, распознаванием текста с картинок (Tesseract OCR) и гибким оформлением в палитре Catppuccin Mocha.
+### Overview
 
-</div>
+Copyboard keeps a searchable history on your computer. Press **Super+V** after binding the shortcut, type a few words or an application class, then press **Enter**. The interface is in Russian. This guide covers Linux with X11 and bspwm.
 
----
+This guide covers [`master` since v0.5.0](https://github.com/NikitaLozinsky/clipq/compare/v0.5.0...master). Build from the branch for file actions, direct path paste and capture pause. The package still reports `0.5.0`.
 
-## Скриншоты
+### Features
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/main.png" alt="Главное окно Copyboard" width="100%"/>
-      <br/><sub><b>Главное окно:</b> поиск, фильтры, закрепление и миниатюры</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/menu.png" alt="Меню форматов вставки" width="100%"/>
-      <br/><sub><b>Меню записи:</b> форматы вставки (Markdown, код, регистр)</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/multiselect.png" alt="Множественное выделение" width="100%"/>
-      <br/><sub><b>Множественное выделение:</b> объединение и пакетная правка</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/settings.png" alt="Окно настроек Copyboard" width="100%"/>
-      <br/><sub><b>Настройки:</b> обои, прозрачность, шрифт, цвета и карточки</sub>
-    </td>
-  </tr>
-</table>
+| Area | What you can do |
+|---|---|
+| History | Search by words or source, filter by type and pin frequently used items. |
+| Text | Paste Markdown as HTML, strip formatting, wrap code or change case. |
+| Files | Paste files, names or paths. Drag a selection into another window. |
+| Screenshots | Paste pixels, export PNG, make Markdown links or extract text with Tesseract. |
+| Selection | Merge items, replace text with a regular expression and undo the last batch. |
+| Window | Pin the window, change fonts, colours, background, opacity and card buttons. |
+| Agents | Paste paths with **Ctrl+V** or choose file contents with **Super+V**. |
+| Privacy | Pause capture with **Ⅱ** for 5, 15 or 60 minutes or resume manually. |
 
----
+### Example
 
-## Возможности
+Copy `notes.md` containing `**Build passed**` in Thunar. In an agent prompt, **Ctrl+V** inserts the local path. To share the contents, press **Super+V** and choose **Исходник** for `**Build passed**` or **С оформлением** for **Build passed** in an HTML editor. A plain text field receives `Build passed` with the latter option.
 
-- **Три типа записей** — текст (включая `text/html`), изображения (`PNG` + автогенерация миниатюр), списки файлов (`text/uri-list` и `x-special/gnome-copied-files`).
-- **Умная автовставка** — возврат фокуса предыдущему окну через `_NET_ACTIVE_WINDOW` и синтез `Ctrl+V` через `XTest` (в терминалах автоматически `Ctrl+Shift+V` для текста, `Ctrl+V` для картинок и экранированные пути для файлов).
-- **Трансформации при вставке** — `Markdown → форматированный HTML`, `Markdown без разметки`, `Блоком кода`, `Одной строкой`, `ВЕРХНИЙ` / `нижний` регистр, пути или имена файлов, вставка PNG как файла, пути или Markdown-ссылки.
-- **Пакетная работа** — выделение по одной (`Ctrl+клик`), диапазоном (`Shift+клик` / `Shift+↑ ↓`), объединение с настраиваемым разделителем, массовые правки (обрезка пробелов, сортировка, уникальные строки, регистр, очистка Markdown) и поиск/замена (в том числе по регулярным выражениям).
-- **Распознавание текста (OCR)** — извлечение текста с изображений по `Alt+V` / `Ctrl+Alt+V` или через CLI `copyboard ocr ID` с предобработкой (оттенки серого, инверсия тёмных скриншотов, апскейл `×2` перед передачей в `tesseract`).
-- **Приватность** — игнорирование записей с подсказкой `x-kde-passwordManagerHint` и копий из указанных `WM_CLASS` (`KeePassXC`, `Bitwarden`, `1Password` по умолчанию).
-- **Мягкое удаление с отменой** — удалённые записи и очистка истории помечаются пакетом в SQLite и легко откатываются по `Ctrl+Z` или кнопкой в тосте; удаление анимируется сдвигом и схлопыванием.
-- **Кастомизация в реальном времени** — обои окна с размытием и затемнением, прозрачность окна и карточек, шрифт, цвета, стиль индикаторов типа, настраиваемая колонка кнопок на карточке, перетаскивание за шапку.
+<details>
+<summary>Paste menu, selection and settings</summary>
 
----
+![Paste formats](docs/screenshots/menu.png)
 
-## Скриншоты в Codex CLI и других терминальных агентах
+![Multiple selection](docs/screenshots/multiselect.png)
 
-Откройте историю через **Super+V** и выберите снимок.
+![Appearance settings](docs/screenshots/settings.png)
 
-- **Enter** прикрепляет изображение из буфера. В Ghostty на русской раскладке для этого нужна привязка физической клавиши V. Она помогает и при прямом **Ctrl+V**.
-- **Shift+Enter** вставляет абсолютный путь. Codex CLI может сразу превратить его во вложение. Для агентов без поддержки Ctrl+V отключите «Картинки в терминал через Ctrl+V», тогда Enter тоже вставит путь.
-- **Alt+Enter** вставляет текстовую ссылку вида `[Скриншот](file:///home/user/Screenshots/shot.png)`. Для открытия файла агенту нужен доступ к локальному каталогу.
-- **Alt+V** распознаёт и вставляет текст с картинки.
+</details>
 
-При вставке файла, пути или ссылки Copyboard ищет побайтно совпадающий PNG в `~/Screenshots`. Если совпадения нет, он создаёт новый файл с правами 0600. Очистка истории эти файлы не удаляет.
+### Architecture
 
-В `~/.config/ghostty/config.ghostty` можно закрепить обе комбинации за физической клавишей V.
+The GTK daemon watches the clipboard and owns the content it provides. Window commands use a Unix socket. The list command reads SQLite directly. [Capture pause](src/ui/pause.rs) survives restarts. [File actions](src/file_content.rs) read the file when you choose an action. History stores the file reference.
+
+```mermaid
+flowchart LR
+  A[CLI] --> B[Unix socket]
+  B --> C[GTK daemon]
+  A -->|list| D[SQLite]
+  C <--> D
+  C <--> E[X11 clipboard]
+  C --> F[Tesseract]
+  F --> C
+  C --> G[XTest]
+  G --> H[Target window]
+```
+
+[Startup](src/main.rs) and [IPC](src/ipc.rs) feed the [window](src/ui/mod.rs). [Capture](src/clip.rs) checks exclusions, then files, text with optional HTML, images and HTML-only input. [Storage](src/store.rs) uses WAL and soft deletion. [Formatting](src/fmt.rs), [OCR](src/ocr.rs) and [X11](src/x11.rs) prepare the result and target the previous window. [Settings](src/ui/settings.rs) update [configuration](src/config.rs) and [CSS](src/ui/style.rs).
+
+<a name="install"></a>
+
+### Installation and usage
+
+Start in a directory where you keep projects. The following commands work in fish and Bash. Use an X11 session with bspwm, Rust 1.92+ with Cargo, a C compiler, pkg-config and GTK 4.14+. On Arch Linux, install missing packages. The second command is optional for OCR. If you already use rustup, omit the rust package.
+
+```sh
+sudo pacman -S --needed base-devel git rust gtk4 sxhkd
+sudo pacman -S --needed tesseract tesseract-data-rus tesseract-data-eng
+```
+
+```sh
+git clone https://github.com/NikitaLozinsky/clipq.git
+cd clipq
+cargo build --release --locked
+./target/release/copyboard show
+```
+
+The first launch can keep the terminal busy. Copy a short test string from another window, then run the next commands from a second terminal in the repository. Check that the string appears.
+
+```sh
+./target/release/copyboard list -n 3
+./target/release/copyboard toggle
+```
+
+For the integration examples, install the binary in a directory on your session PATH. Check for an existing launcher before installing.
+
+```sh
+cargo install --path . --locked
+```
+
+`~/.config/bspwm/bspwmrc`
+
+```sh
+copyboard daemon &
+```
+
+`~/.config/sxhkd/sxhkdrc`
+
+```sxhkd
+super + v
+    copyboard toggle
+
+super + ctrl + v
+    copyboard settings
+```
+
+Reload sxhkd after editing. The daemon applies a one-time floating window rule. Clicks outside the window are detected via XInput2. Hiding on focus loss is off by default. Running show, toggle or settings from a different build can replace the running daemon.
+
+<a name="files"></a>
+
+### File actions and agent workflows
+
+Copy local files in Thunar with **Ctrl+C**. With the daemon running, **Ctrl+V** offers one path per line to Codex Desktop and Antigravity Desktop. In configured terminals such as Ghostty, Copyboard uses **Ctrl+Shift+V** with shell quoting by default. Disable “Файлы в терминал через Ctrl+V” if a terminal editor needs this key. The agent needs access to those paths. Turning off “Вставлять сразу” leaves Ctrl+V to the receiving app. The file list returns about 0.7 seconds after the last paste unless the clipboard changed. Cut operations in Thunar are left alone.
+
+Click a file card to paste the file in a file manager or its path in an agent. For one regular local file, the buttons read its current contents on demand. Text must be UTF-8 up to 1 MiB. Symbolic links are excluded. Other clipboard managers may record the result.
+
+| Input | Buttons |
+|---|---|
+| Markdown | Source, formatted HTML with plain fallback, or plain text via the context menu |
+| Source code, BSL, logs, JSON, CSV and configs | Text or a fenced Markdown block with language |
+| PNG | Image or OCR text |
+| Other files, directories and groups | Paths or names, one per line |
+
+### Screenshots and terminals
+
+Use **Enter** for a clipboard image, **Shift+Enter** for its path and **Alt+Enter** for a Markdown link. Disable “Картинки в терминал через Ctrl+V” to make Enter send a path instead. For a PNG file, the image button then uses the original path without exporting another file. The image button on a screenshot card can switch from OCR to a link in settings. A group of images is exported as files or paths in copy order. Mixed selections include paths. Dragging can export PNG even if cancelled.
+
+For Ghostty, bind the physical V key in `~/.config/ghostty/config.ghostty` to keep shortcuts working across layouts.
 
 ```ini
 keybind = ctrl+key_v=text:\x16
 keybind = ctrl+shift+key_v=paste_from_clipboard
 ```
 
-По умолчанию Copyboard отключает GL и Vulkan для своего окна, чтобы снизить расход памяти. Чтобы выбрать другой режим отрисовки, задайте `GSK_RENDERER` или `GDK_DISABLE` при запуске демона.
+### Keyboard and CLI reference
 
-## Архитектура
+Pin the window with the header pin to keep it open between pastes. Focus the destination before choosing a card. The close button unpins and hides the window. The trash button clears unpinned history immediately. The **?** button shows shortcuts.
 
-### Модули и связи
+<details>
+<summary>All shortcuts</summary>
+
+| Keys | Action |
+|---|---|
+| `Super+V` | Toggle the window via sxhkd |
+| `Super+Ctrl+V` | Open settings via sxhkd |
+| Typing | Search by words and source WM_CLASS |
+| `Enter`, click | Paste using the target defaults |
+| `Shift+Enter` | Plain text or path to PNG |
+| `Alt+Enter` | Markdown link to PNG |
+| `Ctrl+Enter`, `right-click` | Paste menu |
+| `Alt+1` … `Alt+9` | Paste the numbered visible item |
+| `Ctrl+C` | Copy without sending paste keys |
+| `↑` `↓`, `PgUp` / `PgDn` | Move between entries |
+| `←` `→`, `Ctrl+Tab` | Switch tabs (left and right require an empty search) |
+| `Ctrl+click`, `Shift+click`, `Shift+↑ ↓` | Select multiple items |
+| `Ctrl+A`, `Ctrl+Space` | Select all or toggle the current item |
+| `Enter` with selection | Paste selected items together |
+| `Ctrl+E` | Edit text or file paths |
+| `Ctrl+H` | Find and replace with regex and case controls |
+| `Ctrl+P` | Pin or unpin an item |
+| `Del` | Delete unpinned items in selection |
+| `Ctrl+Shift+Del` | Clear unpinned history |
+| `Ctrl+Z` | Undo the latest deletion or batch edit |
+| `Alt+V` | OCR and paste |
+| `Ctrl+Alt+V` | OCR and edit, Ctrl+S updates clipboard |
+| `Ctrl+,` | Toggle settings |
+| `Esc` | Clear selection, then search, then hide |
+
+</details>
+
+Run these examples with an installed binary. Replace 42 with an existing text ID. The daemon must be running for copy and OCR.
+
+```sh
+copyboard --help
+copyboard list -n 20
+copyboard copy 42 -f md-rich
+copyboard settings
+copyboard hide
+```
+
+`copyboard` defaults to `toggle`. Other commands include `show`, `daemon --then show`, `ocr ID`, `clear` and `quit`.
+
+With an updated daemon, `copy` and `ocr` exit with code 0 once the clipboard is ready. On failure, read stderr. If the client reports an older daemon, run `copyboard show` to reload it. Window display commands only acknowledge the request.
+
+Copyboard cancels a pending automatic paste if you change the clipboard or switch to another window. It waits up to one second for the keys to be released.
+
+Only one OCR job runs at a time. The recognition time limit is 45 seconds. Press **Esc** in the history list or close the window to cancel an OCR job started there. CLI jobs run independently of the window.
+
+The client waits 3 seconds for a reply (60 for OCR). A timeout leaves the outcome unknown. Check history before retrying `clear`. If no daemon is listening when the client connects, `clear` permanently deletes unpinned entries.
+
+The first database open upgrades SQLite to schema 1 in one transaction. Existing IDs stay intact. New IDs increase even after clearing history. IDs deleted before the upgrade and above the largest surviving ID may be reused.
+
+| Format | Output |
+|---|---|
+| `original` / `plain` | Original or plain text |
+| `md-rich` / `md-strip` / `md-raw` | HTML with fallback, stripped text or Markdown source |
+| `code` / `oneline` | Fenced code or one line |
+| `upper` / `lower` | Uppercase or lowercase |
+| `paths` / `names` | File paths or names |
+| `image-file` / `image-path` / `image-link` | PNG as a file, path or Markdown link |
+
+### Storage and limits
+
+| Data | Default path |
+|---|---|
+| Settings | `~/.config/copyboard/config.json` |
+| History | `~/.local/share/copyboard/history.db` |
+| Pause deadline | `~/.local/share/copyboard/capture.pause` |
+| Optional OCR models | `~/.local/share/copyboard/tessdata/` |
+| Exported images | `~/Screenshots/` |
+| Icon cache | `~/.cache/copyboard/icons/` |
+| Daemon socket | `$XDG_RUNTIME_DIR/copyboard.sock` |
+
+Old clipq data and settings migrate if the destination is absent. The daemon skips configured window classes and KDE password hints. Ordinary text can still contain secrets. Search matches case-insensitive substrings anywhere in the text and source application name. Each word in the query must match. Undo a deletion before another deletion or daemon restart. Clearing history leaves the clipboard and exported files intact. Export reuses identical PNGs and creates new ones with mode 0600.
+
+**Pause capture** with **Ⅱ** in the header for 5, 15 or 60 minutes, or until you choose **Продолжить**. The remaining time is visible in the window. Pausing stops clipboard capture and file shortcut interception. Other clipboard managers can still record copies. Search, pasting and explicit actions such as saving an edit or running OCR remain available.
+
+The pause survives daemon restarts. On resume, Copyboard waits for the next clipboard change through XFixes. It skips the current contents even if the timer expired while the daemon was stopped. The deadline file contains no clipboard data.
+
+**Settings recovery**
+
+A missing config starts with defaults. If the file is unreadable or invalid, automatic capture and settings writes stop to protect your exclusions and original file. Fix the file or its permissions and click **Повторить** to reload it, replacing temporary settings. After a write failure the same button retries saving your current changes.
+
+The history limit applies to new captures, merged entries, copies saved in the editor and OCR results. Pinned entries are excluded. If trimming fails, the addition is rolled back.
+
+Capture limits are 16 MiB for text or URI lists, 4 MiB for HTML and 25 MiB by default for PNG. Thumbnail and OCR checks limit dimensions to 16,384 pixels per side and the pixel budget to 128 MiB. GTK can allocate additional memory. If the clipboard changes while OCR runs on a history image, look for the result in history.
+
+### Build and verification
+
+From the repository root, run the tests and check the CLI. For a desktop check, copy a short Markdown sample and verify both formatted and plain paste. The Rust tests alone do not exercise X11 focus or keyboard layouts.
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets
+./target/release/copyboard --help
+```
+
+For a live Ghostty check on Arch Linux, run these commands in X11 with Python 3, Xephyr, bspwm, sxhkd, Ghostty, XTest, setxkbmap, xclip, xdotool, xprop and D-Bus installed.
+
+```sh
+cargo build --locked
+python3 src/tests/ghostty_x11.py
+```
+
+The test runs in an isolated X11 session with temporary settings and a separate database. It checks PNG bytes, paths, Markdown links, repeated paste and cancellation on US and RU layouts. Leave the host layout and clipboard unchanged during the run. Exit 77 means the test was skipped. For an optional Codex check, verify the attachment in an unsent draft.
+
+By default Copyboard disables GL and Vulkan when neither `GSK_RENDERER` nor `GDK_DISABLE` is set. Set either variable before launching the daemon to override this.
+
+[Back to top](#top) · [Русский](#русский) · [Change history](https://github.com/NikitaLozinsky/clipq/commits/master/)
+
+## Русский
+
+### Обзор
+
+Copyboard хранит историю на компьютере. Настройте **Super+V**, откройте окно, наберите несколько слов или класс приложения и нажмите **Enter**. Интерфейс на русском языке. Инструкция рассчитана на Linux с X11 и bspwm.
+
+Инструкция описывает [изменения в `master` после v0.5.0](https://github.com/NikitaLozinsky/clipq/compare/v0.5.0...master). Для кнопок на карточках файлов, прямой вставки путей и паузы записи соберите проект из ветки. Номер пакета пока остался `0.5.0`.
+
+### Возможности
+
+| Раздел | Что можно сделать |
+|---|---|
+| История | Искать по словам и источнику, фильтровать по типу, закреплять частые записи. |
+| Текст | Вставить Markdown как HTML, убрать оформление, выделить код или сменить регистр. |
+| Файлы | Вставить файлы, имена или пути. Перетащить выделение в другое окно. |
+| Снимки | Вставить картинку, экспортировать PNG, получить Markdown-ссылку или распознать текст через Tesseract. |
+| Выделение | Объединить записи, заменить текст по регулярному выражению и отменить последнюю пакетную правку. |
+| Окно | Закрепить окно, настроить шрифты, цвета, фон, прозрачность и кнопки. |
+| Агенты | Вставить пути через **Ctrl+V** или выбрать содержимое файла через **Super+V**. |
+| Приватность | Кнопкой **Ⅱ** приостановить запись на 5, 15 или 60 минут либо до ручного возобновления. |
+
+### Пример
+
+Скопируйте в Thunar файл `notes.md` со строкой `**Сборка готова**`. В поле ввода агента **Ctrl+V** вставит локальный путь. Чтобы передать содержимое, нажмите **Super+V**. Кнопка **Исходник** вставит `**Сборка готова**`, а **С оформлением** — **Сборка готова** жирным шрифтом в HTML-редакторе или `Сборка готова` в обычном поле.
+
+<details>
+<summary>Меню вставки, выделение и настройки</summary>
+
+![Форматы вставки](docs/screenshots/menu.png)
+
+![Выделение нескольких записей](docs/screenshots/multiselect.png)
+
+![Настройки оформления](docs/screenshots/settings.png)
+
+</details>
+
+### Архитектура
+
+Демон GTK следит за буфером и владеет данными после вставки. Команды окна идут через Unix-сокет. Команда просмотра списка читает SQLite напрямую. [Пауза записи](src/ui/pause.rs) сохраняется при перезапуске. В истории хранится ссылка на файл. [Обработчик файлов](src/file_content.rs) читает содержимое при выборе действия.
 
 ```mermaid
 flowchart LR
-    CLI["CLI (main.rs)<br/>clap / миграция clipq"] -->|"$XDG_RUNTIME_DIR/copyboard.sock"| IPC["IPC-сервер (ipc.rs)<br/>UnixStream + async-channel"]
-    IPC --> UI["UI-демон (ui/mod.rs)<br/>GTK4 ApplicationWindow"]
-
-    UI --> Style["Генератор CSS (ui/style.rs)<br/>Catppuccin Mocha + тема"]
-    UI --> Settings["Настройки (ui/settings.rs)<br/>применение на лету"]
-    UI --> Clip["Буфер обмена (clip.rs)<br/>gdk::Clipboard + миниатюры"]
-    UI --> Fmt["Форматы и правка (fmt.rs)<br/>pulldown-cmark + regex"]
-    UI --> Store["Хранилище (store.rs)<br/>SQLite WAL + soft-delete"]
-    UI --> OCR["OCR (ocr.rs)<br/>предобработка + tesseract"]
-    UI --> X11["X11 / bspwm (x11.rs)<br/>XTest + XInput2 + EWMH"]
-    Settings --> Config["Конфиг (config.rs)<br/>~/.config/copyboard/config.json"]
+  A[CLI] --> B[Unix-сокет]
+  B --> C[Демон GTK]
+  A -->|list| D[SQLite]
+  C <--> D
+  C <--> E[Буфер X11]
+  C --> F[Tesseract]
+  F --> C
+  C --> G[XTest]
+  G --> H[Окно назначения]
 ```
 
-### Жизненный цикл вызова (`Super+V`) и автовставки
+[Запуск](src/main.rs) и [IPC](src/ipc.rs) связаны с [окном](src/ui/mod.rs). [Захват](src/clip.rs) проверяет исключения, затем файлы, текст с возможным HTML, картинки и HTML без текста. [Хранилище](src/store.rs) использует WAL и мягкое удаление. [Форматы](src/fmt.rs), [OCR](src/ocr.rs) и [X11](src/x11.rs) готовят результат и возвращают фокус предыдущему окну. [Настройки](src/ui/settings.rs) обновляют [конфигурацию](src/config.rs) и [CSS](src/ui/style.rs).
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User as Пользователь (sxhkd)
-    participant CLI as copyboard CLI
-    participant Daemon as Демон (GTK4 + UI)
-    participant WM as X11 / bspwm
-    participant Target as Активное окно
+<a name="setup"></a>
 
-    User->>CLI: Super+V (copyboard toggle)
-    CLI->>Daemon: "toggle <exe_path>" по Unix-сокету
-    alt Бинарник пересобран
-        Daemon->>Daemon: exec(exe_path, "daemon --then toggle")
-    end
-    Daemon->>WM: Запомнить _NET_ACTIVE_WINDOW и WM_CLASS
-    Daemon->>WM: Одноразовое bspc rule (floating, sticky, геометрия)
-    Daemon-->>User: Показать окно, фокус в строку поиска
-    User->>Daemon: Выбор записи (Enter / Shift+Enter / Ctrl+Enter)
-    Daemon->>Daemon: Установить ContentProvider в gdk::Clipboard
-    Daemon->>WM: Спрятать окно, активировать прежнее окно
-    WM-->>Target: Вернуть фокус
-    Daemon->>Target: XTest: Ctrl+V (или Ctrl+Shift+V в терминале)
+### Установка и использование
+
+Начните в каталоге проектов. Команды подходят для fish и Bash. Нужны сеанс X11 с bspwm, Rust 1.92+ с Cargo, компилятор C, pkg-config и GTK 4.14+. В Arch Linux установите недостающие пакеты. Вторая команда нужна только для OCR. Если используете rustup, исключите rust из команды установки пакетов.
+
+```sh
+sudo pacman -S --needed base-devel git rust gtk4 sxhkd
+sudo pacman -S --needed tesseract tesseract-data-rus tesseract-data-eng
 ```
 
-### Пайплайн захвата буфера и OCR
-
-```mermaid
-flowchart TD
-    Change["Событие изменения gdk::Clipboard"] --> Guard{"Секрет или ignore_classes?<br/>(x-kde-passwordManagerHint)"}
-    Guard -- Да --> Skip["Пропустить копию"]
-    Guard -- Нет --> Files{"Есть text/uri-list или<br/>gnome-copied-files?"}
-    Files -- Да --> SaveFiles["Сохранить Kind::Files (URI + пути)"]
-    Files -- Нет --> Text{"Есть текст<br/>(непустой)?"}
-    Text -- Да --> SaveText["Сохранить Kind::Text (+ text/html до 4 МБ)"]
-    Text -- Нет --> Image{"Есть PNG / Texture<br/>и включён store_images?"}
-    Image -- Да --> Thumb["Генерация миниатюры (image crate)<br/>и сохранение Kind::Image"]
-    Image -- Нет --> HtmlFallback["Fallback: text/html -> plain text"]
-
-    OcrTrigger["Alt+V / Ctrl+Alt+V / copyboard ocr"] --> Prep["ocr::prepare():<br/>luma8 -> автоинверсия тёмных -> upscale x2"]
-    Prep --> Tess["tesseract stdin stdout -l langs --psm 3"]
-    Tess --> Tidy["Очистка пробелов и сохранение в историю"]
-    Tidy --> Check{"Запрос ещё актуален?"}
-    Check -- Да --> Copy["Копирование или вставка"]
+```sh
+git clone https://github.com/NikitaLozinsky/clipq.git
+cd clipq
+cargo build --release --locked
+./target/release/copyboard show
 ```
 
----
+Первый запуск может занять терминал. Скопируйте короткую тестовую строку из другого окна. В другом терминале из корня проекта выполните команды ниже и найдите строку в списке.
 
-## Горячие клавиши и управление
+```sh
+./target/release/copyboard list -n 3
+./target/release/copyboard toggle
+```
 
-**Корзина** сразу очищает историю, сохраняя закреплённые записи. Чтобы удалить закреплённую запись, сначала открепите её (Ctrl+P). Это правило действует и при групповом удалении. Системный буфер обмена не меняется. Последнее удаление можно отменить через Ctrl+Z.
+Для примеров интеграции установите бинарник в каталог из PATH графического сеанса. Перед установкой проверьте, нет ли уже одноимённого скрипта запуска.
 
-**Шестерёнка** открывает настройки. Кнопка «Найти и заменить» находится справа от счётчика записей (Ctrl+H).
+```sh
+cargo install --path . --locked
+```
 
-**Булавка в шапке** закрепляет окно поверх других в bspwm. Клик снаружи, Esc и вставка оставляют его открытым. Super+V возвращает фокус. Для выбора адресата переключитесь в нужное приложение, затем нажмите на карточку. Повторное нажатие булавки возвращает автоскрытие. Крестик скрывает окно, снимает закрепление и оставляет демон работать.
+`~/.config/bspwm/bspwmrc`
 
-**Несколько снимков.** Отметьте картинки через Ctrl+клик или Shift+клик и нажмите Enter либо «Вставить вместе». Copyboard передаст список PNG в порядке копирования. Codex CLI прикрепляет их отдельными изображениями. Если выделить ещё и текст, снимки войдут в сообщение путями.
+```sh
+copyboard daemon &
+```
 
-**Перетаскивание.** Зажмите левую кнопку мыши на карточке и перенесите её в принимающее окно. Если карточка отмечена, переносится вся отмеченная группа. Текст передаётся как текст, картинки и файлы — как файлы. Оригиналы и текущий буфер сохраняются. При начале перетаскивания PNG может сохраниться в `~/Screenshots`, даже если отменить перенос.
+`~/.config/sxhkd/sxhkdrc`
 
-**Ограничения захвата.** Для текста и списков файлов действует лимит 16 МиБ, для HTML — 4 МиБ. Если HTML больше лимита, доступный обычный текст сохраняется. Размер PNG ограничен настройкой (по умолчанию 25 МиБ). Для миниатюр и OCR каждая сторона ограничена 16 384 пикселями, а объём пикселей — 128 МиБ при расчёте минимум по 4 байта на пиксель. Это не предел памяти процесса. GTK может выделить память под текстуру, перекодированный PNG или строку до передачи их приложению.
+```sxhkd
+super + v
+    copyboard toggle
 
-**Текст с картинки.** Кнопка «Текст» под снимком запускает OCR и вставляет результат. В настройках в разделе «Карточки: кнопки» можно включить «„Ссылка“ вместо „Текст“ под картинкой». Горячие клавиши обоих действий остаются доступны.
+super + ctrl + v
+    copyboard settings
+```
 
-Если во время OCR изменился буфер, результат останется в истории. Для распознавания из окна то же правило действует при потере фокуса, смене адресата или повторном открытии Copyboard. Команда `copyboard ocr ID` работает и при скрытом окне.
+Перезагрузите конфигурацию sxhkd. Демон применяет разовое правило плавающего окна. Клики снаружи отслеживаются через XInput2, скрытие при потере фокуса по умолчанию выключено. Запуск show, toggle или settings из другой сборки может заменить работающий демон.
+
+<a name="файлы"></a>
+
+### Файлы и работа с агентами
+
+Нажмите **Super+V** после копирования файла в проводнике. Клик по имени или **Enter** вставляет сам файл, а в терминалах и окнах агентов — путь. Кнопки под именем позволяют вставить содержимое.
+
+| Файл | Действия |
+|---|---|
+| Markdown | **Исходник** сохраняет разметку. **С оформлением** передаёт HTML и текстовую версию для приложений без HTML. Через ПКМ можно выбрать только текст без разметки. |
+| Исходники, включая Rust, Python и 1С, текст, логи, конфиги, JSON, CSV | **Текст** вставляет содержимое. **Блок кода** оборачивает его в Markdown с указанием языка. |
+| PNG | **Картинка** вставляет изображение. **Текст** запускает распознавание через Tesseract. |
+| Другие форматы, папки и группы | **Путь** и **Имя** вставляют адрес или название. Для нескольких файлов — по одному на строку. |
+
+Copyboard читает текущую версию файла при нажатии кнопки. Для чтения нужен один обычный локальный файл без символьной ссылки. Текст должен быть в UTF-8 размером до 1 МиБ. Для PNG действует лимит из настроек. Результат попадает в системный буфер, его могут сохранить другие менеджеры буфера обмена.
+
+**Прямая вставка**
+
+Скопируйте локальные файлы в Thunar через **Ctrl+C** и нажмите **Ctrl+V** в поле ввода агента. Copyboard должен быть запущен.
+
+- В Codex Desktop и Antigravity Desktop каждый путь вставляется с новой строки. Это ссылка на локальный файл в виде текста. Агенту нужен доступ к этому пути.
+- В терминалах, включая Ghostty с Codex CLI и Antigravity CLI, Copyboard отправляет **Ctrl+Shift+V**. По умолчанию пути разделены пробелами и при необходимости заключены в кавычки. Если **Ctrl+V** нужен терминальному редактору, выключите «Файлы в терминал через Ctrl+V» в настройках.
+- Если отключить «Вставлять сразу», Ctrl+V обрабатывает само приложение.
+- Примерно через 0,7 с после последней вставки Copyboard возвращает список файлов для вставки в проводник, если за это время вы ничего не скопировали. Вырезание в Thunar, обычный текст и снимки из буфера сохраняют штатное поведение.
+
+### Снимки и терминалы
+
+Для картинки из буфера нажмите **Enter**, для пути — **Shift+Enter**, для Markdown-ссылки — **Alt+Enter**. Отключите «Картинки в терминал через Ctrl+V», чтобы Enter передавал путь. В настройках кнопку OCR можно заменить на ссылку. Группа снимков экспортируется файлами или путями в порядке копирования. Смешанное выделение содержит пути. При перетаскивании PNG может сохраниться даже после отмены.
+
+Если отключить «Картинки в терминал через Ctrl+V», кнопка «Картинка» у PNG-файла вставит в терминал исходный путь без создания копии.
+
+В Ghostty закрепите физическую клавишу V в `~/.config/ghostty/config.ghostty`, чтобы сочетания работали на разных раскладках.
+
+```ini
+keybind = ctrl+key_v=text:\x16
+keybind = ctrl+shift+key_v=paste_from_clipboard
+```
+
+### Клавиши и команды CLI
+
+Булавка в шапке оставляет окно открытым между вставками. Перед выбором карточки переключитесь в окно назначения. Крестик снимает закрепление и скрывает окно. Корзина сразу очищает незакреплённые записи. Кнопка **?** показывает сочетания клавиш.
+
+<details>
+<summary>Все сочетания клавиш</summary>
 
 | Клавиши | Действие |
 |---|---|
@@ -172,7 +426,7 @@ flowchart TD
 | `Alt+Enter` | Ссылка на PNG в Markdown |
 | `Ctrl+Enter`, `ПКМ` | Меню форматов вставки («Вставить как…») |
 | `Alt+1` … `Alt+9` | Быстро вставить N-ю запись из видимого списка |
-| `Ctrl+C` | Положить в буфер обмена без вставки и скрытия окна |
+| `Ctrl+C` | Положить в буфер обмена без автовставки |
 | `↑` `↓`, `PgUp` / `PgDn` | Навигация по записям |
 | `←` `→`, `Ctrl+Tab` | Переключение вкладок (`Все` / `Текст` / `Картинки` / `Файлы` / `★`) |
 | `Ctrl+клик`, `Shift+клик`, `Shift+↑ ↓` | Множественное выделение записей |
@@ -183,122 +437,90 @@ flowchart TD
 | `Ctrl+P` | Закрепить / открепить запись |
 | `Del` | Удалить незакреплённые из выбранных (с отменой) |
 | `Ctrl+Shift+Del` | Очистить всю историю, кроме закреплённых |
-| `Ctrl+Z` | Отменить последнее удаление или правку |
+| `Ctrl+Z` | Отменить последнее удаление или пакетную правку |
 | `Alt+V` | Распознать текст с картинки (Tesseract OCR) и вставить |
 | `Ctrl+Alt+V` | Распознать текст с картинки, положить в буфер и открыть правку (`Ctrl+S` обновляет запись и буфер) |
 | `Ctrl+,` | Открыть / закрыть настройки |
 | `Esc` | Поэтапно: снять выделение → очистить поиск → закрыть окно |
 
-> Подсказка по клавишам также доступна прямо в шапке окна по кнопке **`?`**.
-
----
-
-## Команды CLI
-
-```bash
-copyboard [toggle|show|settings|hide]   # управление окном (по умолчанию toggle)
-copyboard daemon [--then show]          # запуск фонового демона без окна
-copyboard list [-n 20]                  # вывести последние записи из SQLite
-copyboard copy <ID> [-f md-rich]        # положить запись в буфер в заданном формате
-copyboard ocr <ID>                      # распознать текст на картинке-записи в буфер
-copyboard clear                         # удалить только незакреплённые записи
-copyboard quit                          # корректно завершить демон
-```
-
-<details>
-<summary><b>Доступные форматы для <code>copyboard copy ID -f &lt;FMT&gt;</code></b></summary>
-
-| Идентификатор | Описание |
-|---|---|
-| `original` | Как скопировано (по умолчанию) |
-| `plain` | Простой текст без HTML |
-| `md-rich` | Markdown → форматированный `text/html` + `text/plain` |
-| `md-strip` | Markdown → чистый текст без разметки |
-| `md-raw` | Исходный Markdown как `text/plain` |
-| `code` | Обёрнуть в блок кода ```` ``` ... ``` ```` |
-| `oneline` | Склеить в одну строку |
-| `upper` / `lower` | Верхний / нижний регистр |
-| `paths` / `names` | Для файлов: пути построчно / только имена файлов |
-| `image-file` / `image-path` / `image-link` | PNG как файл, абсолютный путь или Markdown-ссылка |
-
 </details>
 
----
-
-## Сборка и настройка
-
-### Системные зависимости (Arch Linux)
-
-- **Rust** `1.92+` (edition `2024`)
-- **GTK4** `4.14+` (`gtk4`)
-- **Tesseract OCR** (опционально, для `Alt+V` / `copyboard ocr`):
-
-```bash
-sudo pacman -S gtk4 tesseract tesseract-data-rus tesseract-data-eng
-```
-
-> Вместо системных языковых пакетов можно положить файлы `*.traineddata` (например, из [tessdata_best](https://github.com/tesseract-ocr/tessdata_best)) в `~/.local/share/copyboard/tessdata/`.
-
-### Сборка из исходников
-
-```bash
-git clone https://github.com/NikitaLozinsky/clipq.git
-cd clipq
-cargo build --release
-```
-
-Собранный бинарник будет находиться в `target/release/copyboard`. При запуске новой версии команды `toggle` / `show` / `settings` автоматически перезапустят работающий демон свежим бинарником (`maybe_reexec`).
-
-### Интеграция с `bspwm` и `sxhkd`
-
-В `~/.config/bspwm/bspwmrc`:
+Примеры рассчитаны на установленную программу. Замените 42 на ID существующего текста. Для копирования и OCR нужен работающий демон.
 
 ```sh
-copyboard daemon &
+copyboard --help
+copyboard list -n 20
+copyboard copy 42 -f md-rich
+copyboard settings
+copyboard hide
 ```
 
-В `~/.config/sxhkd/sxhkdrc`:
+По умолчанию `copyboard` выполняет `toggle`. Также доступны `show`, `daemon --then show`, `ocr ID`, `clear` и `quit`.
 
-```sh
-super + v
-    copyboard toggle
+С обновлённым демоном `copy` и `ocr` возвращают код 0, когда результат уже в буфере. При ошибке причина выводится в stderr. Если клиент сообщил о старом демоне, обновите его командой `copyboard show`. Команды показа окна подтверждают только приём запроса.
 
-super + ctrl + v
-    copyboard settings
-```
+Если во время ожидания автовставки вы скопируете новые данные или переключитесь в другое окно, Copyboard отменит вставку. На отпускание клавиш отводится до одной секунды.
 
-> В `bspwm` окно открывается с одноразовым правилом `state=floating sticky=on focus=on`, а опция «прятать при потере фокуса» по умолчанию отключена, чтобы окно не исчезало при `focus_follows_pointer` — вместо этого используется неблокирующий глобальный перехват кликов через `XInput2` (`hide_on_click_outside`).
+Одновременно выполняется одно распознавание. Лимит для OCR — 45 секунд. Чтобы отменить распознавание, запущенное из истории, нажмите **Esc** в списке или закройте окно. Закрытие окна не прерывает OCR, запущенный из CLI.
 
----
+Клиент ждёт ответа 3 секунды, для OCR — 60 секунд. После тайм-аута результат неизвестен. Проверьте историю перед повтором `clear`. Если при подключении нет запущенного демона, `clear` безвозвратно удаляет незакреплённые записи.
 
-## Файлы и структура проекта
+При первом открытии Copyboard переводит базу на схему 1 в одной транзакции. Номера записей сохраняются. Новые ID растут даже после очистки. Номера, удалённые до обновления и превышающие наибольший сохранившийся ID, могут встретиться снова.
 
-### Расположение пользовательских данных
+| Формат | Результат |
+|---|---|
+| `original` / `plain` | Оригинал или обычный текст |
+| `md-rich` / `md-strip` / `md-raw` | HTML с текстовой версией, текст без разметки или исходный Markdown |
+| `code` / `oneline` | Блок кода или одна строка |
+| `upper` / `lower` | Верхний или нижний регистр |
+| `paths` / `names` | Пути или имена файлов |
+| `image-file` / `image-path` / `image-link` | PNG как файл, путь или Markdown-ссылка |
 
-| Назначение | Путь |
+### Данные и ограничения
+
+| Данные | Стандартный путь |
 |---|---|
 | Настройки | `~/.config/copyboard/config.json` |
 | База истории (SQLite) | `~/.local/share/copyboard/history.db` |
+| Срок паузы | `~/.local/share/copyboard/capture.pause` |
 | Пользовательские модели OCR | `~/.local/share/copyboard/tessdata/` |
 | Экспортированные PNG | `~/Screenshots/` |
-| Кэш SVG-иконок | `~/.cache/copyboard/` |
+| Кэш SVG-иконок | `~/.cache/copyboard/icons/` |
 | IPC-сокет демона | `$XDG_RUNTIME_DIR/copyboard.sock` |
 
-При первом запуске каталоги прежнего имени `clipq` (`~/.config/clipq`, `~/.local/share/clipq`) переносятся автоматически.
+Каталоги настроек и данных clipq переносятся, если новых ещё нет. Демон пропускает исключённые классы окон и копии с меткой пароля KDE. Обычный текст всё равно может содержать секреты. Поиск без учёта регистра находит подстроки по всему тексту и названию приложения. Каждое слово запроса должно встретиться в записи или её источнике. Отменить удаление можно до следующего удаления или перезапуска. Очистка оставляет системный буфер и экспортированные файлы. Экспорт повторно использует одинаковые PNG и создаёт новые с правами 0600.
 
-### Исходный код
+**Приостановить запись** можно через **Ⅱ** в шапке на 5, 15 или 60 минут либо до нажатия **Продолжить**. В окне видно оставшееся время. На паузе Copyboard не захватывает буфер и не перехватывает Ctrl+V для файлов. Другие менеджеры буфера могут продолжать запись. Поиск, вставка и явные действия вроде сохранения правки или запуска OCR остаются доступны.
 
-| Путь | Назначение |
-|---|---|
-| [`src/main.rs`](src/main.rs) | Разбор CLI (`clap`), запуск демона, миграция `clipq → copyboard` |
-| [`src/ipc.rs`](src/ipc.rs) | Клиент и сервер однострочного протокола через `UnixListener` |
-| [`src/store.rs`](src/store.rs) | SQLite-хранилище (`WAL`), дедупликация по хэшу, мягкое удаление |
-| [`src/clip.rs`](src/clip.rs) | Асинхронное чтение `gdk::Clipboard`, `ContentProvider`, миниатюры PNG |
-| [`src/fmt.rs`](src/fmt.rs) | Форматы вставки `PasteFmt`, массовые правки `EditOp`, `pulldown-cmark`, `regex` |
-| [`src/ocr.rs`](src/ocr.rs) | Подготовка изображения и распознавание через `tesseract` |
-| [`src/x11.rs`](src/x11.rs) | `x11rb`: активное окно, `WM_CLASS`, позиция курсора, `XTest`, `XInput2` |
-| [`src/config.rs`](src/config.rs) | Сериализация конфигурации с `#[serde(default)]` и миграцией настроек |
-| [`src/ui/mod.rs`](src/ui/mod.rs) | Главное окно, поиск, фильтры, карточки, выделение, тосты, шпаргалка |
-| [`src/ui/settings.rs`](src/ui/settings.rs) | Страница настроек внешнего вида, карточек и поведения |
-| [`src/ui/style.rs`](src/ui/style.rs) | Генерация динамического CSS на базе Catppuccin Mocha |
-| [`icons/`](icons/) | Встроенные символические SVG-иконки (`cb-*.svg`) |
+Пауза сохраняется после перезапуска демона. После возобновления Copyboard ждёт следующей смены буфера через XFixes. Текущее содержимое пропускается, даже если таймер истёк при выключенном демоне. Файл срока паузы не содержит данных буфера.
+
+**Восстановление настроек**
+
+При первом запуске без файла используются стандартные значения. Если config.json не читается или повреждён, автоматический захват и автосохранение отключаются, чтобы сохранить исходный файл и не пропустить исключения. Исправьте файл или права доступа и нажмите **Повторить**. Настройки из файла заменят временные. При ошибке записи та же кнопка повторно сохранит текущие изменения.
+
+Лимит истории действует при захвате, объединении, сохранении новой записи из редактора и распознавании текста. Закреплённые записи не учитываются. Если удалить лишние записи не удалось, добавление отменяется.
+
+Лимиты захвата составляют 16 МиБ для текста и списков URI, 4 МиБ для HTML и по умолчанию 25 МиБ для PNG. Для миниатюр и OCR проверяются размеры до 16 384 пикселей на сторону и объём пикселей до 128 МиБ. GTK может выделить дополнительную память. Если во время OCR снимка из истории буфер изменился, ищите результат в истории.
+
+### Сборка и проверка
+
+Из корня проекта запустите тесты и проверьте CLI. В графическом сеансе скопируйте короткий пример Markdown и проверьте оформленную и обычную вставку. Тесты Rust сами по себе не проверяют фокус X11 и раскладки.
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets
+./target/release/copyboard --help
+```
+
+Для проверки Ghostty в X11 на Arch Linux нужны Python 3, Xephyr, bspwm, sxhkd, Ghostty, XTest, setxkbmap, xclip, xdotool, xprop и D-Bus.
+
+```sh
+cargo build --locked
+python3 src/tests/ghostty_x11.py
+```
+
+Тест запустит отдельный сеанс X11 со временными настройками и базой. На раскладках US и RU он сверит байты PNG, путь, Markdown-ссылку, повторную вставку и отмену. До завершения не меняйте раскладку и буфер основной сессии. Код 77 означает пропуск с пояснением. При желании проверьте вложение в черновике Codex без отправки сообщения.
+
+По умолчанию Copyboard отключает GL и Vulkan, если не заданы `GSK_RENDERER` и `GDK_DISABLE`. Для выбора режима задайте одну из переменных до запуска демона.
+
+[Наверх](#top) · [English](#english) · [История изменений](https://github.com/NikitaLozinsky/clipq/commits/master/)

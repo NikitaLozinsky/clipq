@@ -1,11 +1,15 @@
 //! Окно истории: поиск, фильтры, карточки записей, выбор нескольких, правка, вставка.
 
+mod pause;
 mod settings;
 mod style;
 
+use crate::ocr::Job;
+use std::sync::Arc;
 use crate::clip::{self, Captured};
-use crate::config::{ColumnLayout, Config, IconPos, KindStyle, Position};
-use crate::fmt::{self, EditOp, PasteFmt};
+use crate::config::{ColumnLayout, Config, ConfigError, IconPos, KindStyle, Position};
+use crate::file_content::{self, Content};
+use crate::fmt::{self, EditOp, PasteFmt, PasteKeys};
 use crate::store::{self, Item, Kind, NewItem, Store};
 use crate::x11::{self, X};
 use anyhow::Result;
@@ -14,7 +18,7 @@ use gtk4::{gdk, gio, glib, pango};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -44,7 +48,14 @@ pub struct Ui {
     win: gtk4::ApplicationWindow,
     cfg: RefCell<Config>,
     store: Store,
-    x: Option<X>,
+    x: Option<std::sync::Arc<X>>,
+    file_shortcut: Cell<Option<u32>>,
+    copied_files: RefCell<Vec<String>>,
+    file_owner: Cell<u32>,
+    file_text: RefCell<Option<gdk::ContentProvider>>,
+    file_repeats: Cell<u8>,
+    paste_seq: Cell<u64>,
+    ocr: RefCell<Option<(Arc<Job>, bool)>>,
     items: RefCell<Vec<Item>>,
     textures: RefCell<HashMap<i64, gdk::Texture>>,
     dirty: Cell<bool>,
@@ -53,6 +64,7 @@ pub struct Ui {
     list: gtk4::ListBox,
     scroll: gtk4::ScrolledWindow,
     search: gtk4::SearchEntry,
+    query: RefCell<store::Search>,
     filter: Cell<Filter>,
     filter_btns: Vec<gtk4::ToggleButton>,
     count_label: gtk4::Label,
@@ -98,6 +110,30 @@ pub struct Ui {
     /// Запись, которую copyboard сейчас держит в буфере (правка обновляет и буфер).
     in_clipboard: Cell<Option<i64>>,
     save_pending: Cell<bool>,
+    config_error: Cell<Option<ConfigError>>,
+    config_notice: Notice,
+    pause: pause::Pause,
+}
+
+struct Notice {
+    row: gtk4::Box,
+    text: gtk4::Label,
+    button: gtk4::Button,
+}
+
+impl Notice {
+    fn new(action: &str) -> Self {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let text = label("", &["sel-count"]);
+        text.set_hexpand(true);
+        text.set_wrap(true);
+        let button = gtk4::Button::with_label(action);
+        button.add_css_class("suggested");
+        row.append(&text);
+        row.append(&button);
+        row.set_visible(false);
+        Self { row, text, button }
+    }
 }
 
 fn icon_button(icon: &str, tip: &str) -> gtk4::Button {
@@ -185,9 +221,17 @@ fn parse_target(p: Option<&glib::Variant>) -> String {
     p.and_then(|v| v.get::<String>()).unwrap_or_default()
 }
 
+fn file_actions(it: &Item) -> &'static [(&'static str, &'static str, &'static str)] {
+    let Some(path) = file_content::local_path(&it.uris) else { return &[] };
+    let actions = file_content::actions(&path);
+    if !actions.is_empty() && std::path::Path::new(&path).is_dir() { &[] } else { actions }
+}
+
 impl Ui {
     pub fn new(app: &gtk4::Application) -> Result<Rc<Ui>> {
-        let cfg = Config::load();
+        let loaded = Config::load();
+        let config_error = loaded.as_ref().err().copied();
+        let cfg = loaded.unwrap_or_default();
         let store = Store::open()?;
         store.purge_deleted()?;
 
@@ -229,6 +273,8 @@ impl Ui {
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         top.add_css_class("topbar");
         top.append(&brand);
+        let pause = pause::Pause::new();
+        top.append(&pause.menu);
         top.append(&help_btn);
         top.append(&clear_btn);
         top.append(&settings_btn);
@@ -437,6 +483,10 @@ impl Ui {
         frame.set_margin_start(14);
         frame.set_margin_end(14);
         frame.append(&top);
+        let config_notice = Notice::new("Повторить");
+        config_notice.button.set_tooltip_text(Some("При ошибке чтения загрузить файл заново, заменив временные настройки. При ошибке записи сохранить текущие."));
+        frame.append(&pause.notice.row);
+        frame.append(&config_notice.row);
         let list_tools = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         list_tools.append(&search);
         list_tools.append(&filters);
@@ -469,6 +519,7 @@ impl Ui {
         dim.set_can_target(false);
 
         let toast_label = label("", &[]);
+        toast_label.set_wrap(true);
         let toast_undo = gtk4::Button::with_label("Отменить");
         toast_undo.add_css_class("suggested");
         let toast_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
@@ -507,7 +558,14 @@ impl Ui {
             win,
             cfg: RefCell::new(cfg),
             store,
-            x: X::connect().ok(),
+            x: X::connect().ok().map(std::sync::Arc::new),
+            file_shortcut: Cell::new(None),
+            file_owner: Cell::new(0),
+            file_text: RefCell::new(None),
+            file_repeats: Cell::new(0),
+            paste_seq: Cell::new(0),
+            ocr: RefCell::new(None),
+            copied_files: RefCell::new(Vec::new()),
             items: RefCell::new(Vec::new()),
             textures: RefCell::new(HashMap::new()),
             dirty: Cell::new(true),
@@ -515,6 +573,7 @@ impl Ui {
             list,
             scroll,
             search,
+            query: RefCell::default(),
             filter: Cell::new(Filter::All),
             filter_btns,
             count_label,
@@ -550,8 +609,21 @@ impl Ui {
             skipped: RefCell::new(None),
             in_clipboard: Cell::new(None),
             save_pending: Cell::new(false),
+            config_notice,
+            pause,
+            config_error: Cell::new(None),
         });
 
+        ui.report_config(config_error);
+        let u = ui.clone();
+        ui.config_notice.button.connect_clicked(move |_| u.retry_config());
+        let weak = Rc::downgrade(&ui);
+        app.connect_shutdown(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.flush_config();
+                ui.stop_ocr();
+            }
+        });
         ui.apply_style();
         ui.connect_signals(
             [&sel_all, &sel_paste, &sel_merge, &sel_pin, &sel_del, &sel_none],
@@ -587,16 +659,21 @@ impl Ui {
                     .status();
             }
         });
+        ui.init_pause();
         ui.watch_clipboard();
         // клики мимо окна (XInput2) — прятать окно
         let (tx, rx) = async_channel::unbounded();
-        x11::watch_desktop(tx);
+        if let Some(x) = &ui.x {
+            x11::watch_desktop(x.clone(), tx);
+        }
         let ui2 = ui.clone();
         glib::spawn_future_local(async move {
             while let Ok(event) = rx.recv().await {
                 match event {
                     x11::DesktopEvent::Click(click) => ui2.on_click_anywhere(&click),
+                    x11::DesktopEvent::FilePaste(w) => ui2.paste_files(w),
                     x11::DesktopEvent::Focus(w, class) => {
+                        ui2.update_file_shortcut();
                         if ui2.keep_open.is_active() && class != "copyboard" {
                             ui2.prev_window.set(Some(w));
                             *ui2.prev_class.borrow_mut() = class;
@@ -610,14 +687,24 @@ impl Ui {
 
     // ---------------- команды ----------------
 
-    pub fn command(self: &Rc<Self>, line: &str) {
+    pub fn command(self: &Rc<Self>, line: &str, reply: Option<crate::ipc::Reply>) {
         let mut parts = line.splitn(2, ' ');
         let cmd = parts.next().unwrap_or("");
         let client_exe = parts.next().unwrap_or("").trim();
         if matches!(cmd, "toggle" | "show" | "settings") && self.maybe_reexec(client_exe, cmd) {
             return;
         }
-        match cmd {
+        if cmd == "ocr" && let Ok(id) = client_exe.parse() {
+            let ui = self.clone();
+            glib::spawn_future_local(async move {
+                let result = ui.run_ocr(id, Ocr::Copy).await;
+                if let Some(reply) = reply {
+                    reply.finish(result);
+                }
+            });
+            return;
+        }
+        let result = match cmd {
             "toggle" => {
                 if self.keep_open.is_active() {
                     self.win.present();
@@ -626,34 +713,43 @@ impl Ui {
                 } else {
                     self.show("list");
                 }
+                Ok(())
             }
-            "show" => self.show("list"),
-            "settings" => self.show("settings"),
-            "hide" => self.hide(),
-            "clear" => self.clear(),
-            "quit" => self.app.quit(),
-            "ocr" => {
-                if let Ok(id) = client_exe.trim().parse() {
-                    if self.dirty.get() {
-                        self.refresh();
-                    }
-                    self.ocr_item(id, Ocr::Copy);
-                }
+            "show" | "settings" => {
+                self.show(if cmd == "show" { "list" } else { "settings" });
+                Ok(())
             }
-            "copy" => {
-                // copy <id> <формат>: в буфер без вставки (для скриптов)
-                let mut a = client_exe.split_whitespace();
-                if let (Some(Ok(id)), Some(Some(f))) =
-                    (a.next().map(str::parse), a.next().map(PasteFmt::from_id))
-                {
-                    if self.dirty.get() {
-                        self.refresh();
-                    }
-                    self.paste_item(id, f, false);
-                }
+            "hide" if self.keep_open.is_active() => Err("окно закреплено"),
+            "hide" => {
+                self.hide();
+                Ok(())
             }
-            _ => {}
+            "clear" => self.try_clear().map_err(|_| "не удалось очистить историю"),
+            "quit" => {
+                self.app.quit();
+                Ok(())
+            }
+            "copy" => self.cli_copy(client_exe),
+            "ping" => Ok(()),
+            _ => Err("неизвестная команда или неверные аргументы"),
+        };
+        if let Some(reply) = reply {
+            reply.finish(result);
         }
+    }
+
+    fn cli_copy(self: &Rc<Self>, args: &str) -> Result<(), &'static str> {
+        let (id, format) = args.split_once(' ').ok_or("нужны ID и формат")?;
+        let id = id.parse().map_err(|_| "неверный ID")?;
+        let f = PasteFmt::from_id(format).ok_or("неизвестный формат")?;
+        let item = self.store.get(id).map_err(|_| "ошибка чтения истории")?.ok_or("запись недоступна")?;
+        if (f != PasteFmt::Plain || item.kind == Kind::Image)
+            && !PasteFmt::for_kind(item.kind, item.html.is_some()).contains(&f) {
+            return Err("формат не подходит для этой записи");
+        }
+        self.copy_item(&item, f, false).ok_or("не удалось скопировать запись")?;
+        self.finish_item(id, PasteKeys::CopyOnly);
+        Ok(())
     }
 
     /// Бинарник пересобрали (или зовут другой) — перезапуститься им, сохранив сокет свободным.
@@ -672,6 +768,8 @@ impl Ui {
         if !std::path::Path::new(&target).exists() {
             return false;
         }
+        self.flush_config();
+        self.stop_ocr();
         use std::os::unix::process::CommandExt;
         let _ = std::fs::remove_file(crate::ipc::socket_path());
         let err = std::process::Command::new(&target).args(["daemon", "--then", then]).exec();
@@ -682,6 +780,7 @@ impl Ui {
     // ---------------- показ и скрытие ----------------
 
     fn show(self: &Rc<Self>, page: &str) {
+        self.paste_seq.set(self.paste_seq.get() + 1);
         self.session.set(self.session.get() + 1);
         if let Some(message) = self.skipped.borrow_mut().take() {
             self.notify(&message);
@@ -733,6 +832,7 @@ impl Ui {
         if self.keep_open.is_active() {
             return;
         }
+        self.cancel_window_ocr();
         self.win.set_visible(false);
         self.wall.set_file(gio::File::NONE);
         self.stack.set_visible_child_name("list");
@@ -838,7 +938,10 @@ impl Ui {
         fr: [&gtk4::Button; 2],
     ) {
         let ui = self.clone();
-        self.search.connect_search_changed(move |_| ui.on_filter_changed());
+        self.search.connect_search_changed(move |entry| {
+            *ui.query.borrow_mut() = store::Search::new(&entry.text());
+            ui.on_filter_changed();
+        });
         let ui = self.clone();
         self.search.connect_activate(move |_| ui.activate_selected(PasteFmt::Original));
 
@@ -963,7 +1066,10 @@ impl Ui {
             "paste-as",
             Box::new(move |t| {
                 let (id, f) = t.split_once('|').unwrap_or(("", ""));
-                if let (Ok(id), Some(f)) = (id.parse(), PasteFmt::from_id(f)) {
+                let Ok(id) = id.parse() else { return };
+                if let Some(action) = f.strip_prefix("file-") {
+                    ui.paste_content(id, action.to_owned());
+                } else if let Some(f) = PasteFmt::from_id(f) {
                     ui.paste_item(id, f, true);
                 }
             }),
@@ -1077,6 +1183,10 @@ impl Ui {
             return glib::Propagation::Proceed;
         }
 
+        if k == Key::Escape && self.cancel_window_ocr() {
+            self.notify("Распознавание отменено");
+            return stop;
+        }
         let search_empty = self.search.text().is_empty();
         match k {
             Key::Escape => {
@@ -1389,6 +1499,26 @@ impl Ui {
                 if n > 4 {
                     content.append(&label(&format!("… и ещё {}", n - 4), &["dimmed"]));
                 }
+                let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let add = |title: &str, hint: &str, action: &str| {
+                    let button = gtk4::Button::with_label(title);
+                    button.add_css_class("image-action");
+                    button.set_tooltip_text(Some(hint));
+                    button.set_action_name(Some("win.paste-as"));
+                    button.set_action_target_value(Some(&format!("{id}|{action}").to_variant()));
+                    actions.append(&button);
+                };
+                let formats = file_actions(it);
+                if formats.is_empty() || cfg.width >= 540 {
+                    add(if n == 1 { "Путь" } else { "Пути" }, "Пути текстом (Shift+Enter)", "paths");
+                }
+                if formats.is_empty() {
+                    add(if n == 1 { "Имя" } else { "Имена" }, "Только имена файлов", "names");
+                }
+                for &(action, title, hint) in formats.iter().take(2) {
+                    add(title, hint, &format!("file-{action}"));
+                }
+                content.append(&actions);
                 let dir = it
                     .uris
                     .first()
@@ -1540,7 +1670,7 @@ impl Ui {
                 return Some(clip::provider_text(&it.text, it.html.as_deref()));
             }
             source.set_icon(ui.textures.borrow().get(&id), 8, 8);
-            ui.group_provider(&items, false)
+            ui.group_provider(&items, false, false)
         });
         row.add_controller(drag);
         row
@@ -1582,6 +1712,14 @@ impl Ui {
             mi.set_action_and_target_value(
                 Some("win.paste-as"),
                 Some(&format!("{}|{}", it.id, f.id()).to_variant()),
+            );
+            paste.append_item(&mi);
+        }
+        for &(action, _, hint) in file_actions(it) {
+            let mi = gio::MenuItem::new(Some(hint), None);
+            mi.set_action_and_target_value(
+                Some("win.paste-as"),
+                Some(&format!("{}|file-{action}", it.id).to_variant()),
             );
             paste.append_item(&mi);
         }
@@ -1656,8 +1794,7 @@ impl Ui {
         if !ok {
             return false;
         }
-        let q = self.search.text().to_lowercase();
-        q.split_whitespace().all(|w| it.search_key.contains(w))
+        self.query.borrow().matches(it)
     }
 
     fn on_filter_changed(&self) {
@@ -1786,6 +1923,13 @@ impl Ui {
         drop(items);
         drop(chips);
         self.sel_bar.set_reveal_child(!checked.is_empty());
+        // Не перекрывать повторное нажатие «Объединить» сообщением об ошибке.
+        let margin = if checked.is_empty() {
+            0
+        } else {
+            self.sel_bar.child().map_or(0, |w| w.measure(gtk4::Orientation::Vertical, -1).1)
+        };
+        self.toast.set_margin_bottom(margin);
         self.update_counts();
     }
 
@@ -1903,22 +2047,149 @@ impl Ui {
 
     // ---------------- буфер обмена ----------------
 
+    fn update_file_shortcut(&self) {
+        let Some(x) = &self.x else { return };
+        let target = if self.copied_files.borrow().is_empty() {
+            None
+        } else {
+            x.active_window().filter(|&w| {
+                fmt::direct_file_plan(&x.wm_class(w), &self.cfg.borrow()).is_some()
+            })
+        };
+        if self.file_shortcut.get() == target {
+            return;
+        }
+        if let Some(old) = self.file_shortcut.take() {
+            let _ = x.file_shortcut(old, false);
+        }
+        if let Some(w) = target {
+            if let Err(err) = x.file_shortcut(w, true) {
+                let _ = x.file_shortcut(w, false);
+                eprintln!("copyboard: Ctrl+V: {err}");
+            } else {
+                self.file_shortcut.set(Some(w));
+            }
+        }
+    }
+
+    fn paste_files(self: &Rc<Self>, w: u32) {
+        if self.file_shortcut.get() != Some(w) {
+            return;
+        }
+        let pending = self.file_repeats.get();
+        self.file_repeats.set(pending.saturating_add(1));
+        if pending > 0 || self.file_text.borrow().is_some() {
+            return;
+        }
+        let ui = self.clone();
+        let generation = self.capture_gen.get();
+        glib::spawn_future_local(async move {
+            if let Err(err) = ui.send_files(w, generation).await {
+                eprintln!("copyboard: вставка файлов: {err}");
+            }
+            if generation == ui.capture_gen.get() {
+                ui.file_repeats.set(0);
+            }
+        });
+    }
+
+    async fn send_files(&self, w: u32, generation: u64) -> Result<()> {
+        let Some(x) = &self.x else { return Ok(()) };
+        let Some(display) = gdk::Display::default() else { return Ok(()) };
+        let cb = display.clipboard();
+        let current = || self.capture_gen.get() == generation
+            && self.file_shortcut.get() == Some(w) && x.active_window() == Some(w);
+        let owner = self.file_owner.get();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while current() && !x.paste_ready()? && Instant::now() < deadline {
+            glib::timeout_future(Duration::from_millis(10)).await;
+        }
+        if !current() || owner == 0 || x.clipboard_owner()? != owner || !x.paste_ready()? {
+            return Ok(());
+        }
+        let uris = self.copied_files.borrow().clone();
+        let Some((plan, delay)) = fmt::direct_file_plan(&x.wm_class(w), &self.cfg.borrow()) else {
+            return Ok(());
+        };
+        let shift = plan.keys == PasteKeys::CtrlShiftV;
+        let provider = clip::provider_text(&fmt::file_paths(&uris, plan.quote_paths), None);
+        *self.file_text.borrow_mut() = Some(provider.clone());
+        if !self.set_clipboard(&provider) {
+            self.file_text.take();
+            anyhow::bail!("не удалось занять буфер");
+        }
+        let text_owner = match x.clipboard_owner() {
+            Ok(owner) => owner,
+            Err(err) => {
+                self.file_text.take();
+                return Err(err);
+            }
+        };
+        let result = async {
+            glib::timeout_future(Duration::from_millis(80)).await;
+            let mut restore = Instant::now();
+            while current() && cb.content().as_ref() == Some(&provider) {
+                let n = self.file_repeats.get();
+                if n > 0 && x.paste_ready()? {
+                    // На время XTest отключаем только перехват собственного Ctrl+V.
+                    if !shift {
+                        x.file_shortcut(w, false)?;
+                        self.file_shortcut.set(None);
+                    }
+                    let sent = x.send_paste(w, shift, text_owner);
+                    self.update_file_shortcut();
+                    if !sent? {
+                        break;
+                    }
+                    self.file_repeats.set(n - 1);
+                    restore = Instant::now() + delay;
+                } else if Instant::now() >= restore && (n == 0 || Instant::now() >= deadline) {
+                    break;
+                }
+                glib::timeout_future(Duration::from_millis(10)).await;
+            }
+            Ok(())
+        }.await;
+        if generation == self.capture_gen.get() {
+            self.file_text.take();
+            if cb.content().as_ref() == Some(&provider) && x.clipboard_owner()? == text_owner
+                && !self.set_clipboard(&clip::provider_files(&uris))
+            {
+                anyhow::bail!("не удалось вернуть список файлов в буфер");
+            }
+        }
+        result
+    }
+
     fn watch_clipboard(self: &Rc<Self>) {
         let Some(display) = gdk::Display::default() else { return };
         let cb = display.clipboard();
         let ui = self.clone();
         cb.connect_changed(move |cb| ui.capture(cb));
-        // то, что уже лежит в буфере при запуске
         self.capture(&cb);
     }
 
     fn capture(self: &Rc<Self>, cb: &gdk::Clipboard) {
-        let generation = self.capture_gen.get() + 1;
-        self.capture_gen.set(generation);
-        if cb.is_local() {
+        if cb.is_local() && self.file_text.borrow().as_ref().is_some_and(|p| cb.content().as_ref() == Some(p)) {
             return;
         }
-        self.in_clipboard.set(None);
+        self.file_text.take();
+        self.file_repeats.set(0);
+        let generation = self.capture_gen.get() + 1;
+        self.capture_gen.set(generation);
+        self.copied_files.borrow_mut().clear();
+        self.update_file_shortcut();
+        let local = cb.is_local();
+        if local {
+            if !cb.formats().contain_mime_type("text/uri-list") {
+                return;
+            }
+        } else {
+            self.in_clipboard.set(None);
+        }
+        if self.capture_blocked() || self.pause.waiting() {
+            return;
+        }
         let mut source = self.x.as_ref().map(|x| x.active_class()).unwrap_or_default();
         if source == "copyboard" {
             source.clear();
@@ -1931,7 +2202,7 @@ impl Ui {
         glib::spawn_future_local(async move {
             // программы иногда объявляют форматы чуть позже
             glib::timeout_future(Duration::from_millis(30)).await;
-            if generation != ui.capture_gen.get() {
+            if generation != ui.capture_gen.get() || ui.capture_blocked() {
                 return;
             }
             let (want_images, max_mb, thumb_h) = {
@@ -1940,27 +2211,32 @@ impl Ui {
             };
             let max_png = (max_mb.clamp(1.0, 500.0) * 1024.0 * 1024.0) as usize;
             let skipped = |why: &str| {
-                if generation != ui.capture_gen.get() {
+                if generation != ui.capture_gen.get() || ui.capture_blocked() {
                     return;
                 }
                 let message = format!("Снимок пропущен: {why}");
-                if ui.win.is_visible() {
-                    ui.notify(&message);
-                } else {
-                    *ui.skipped.borrow_mut() = Some(message);
-                }
+                ui.history_error(&message);
             };
             let cap = match clip::read(&cb, want_images, max_png).await {
                 Ok(Some(cap)) => cap,
                 Ok(None) => return,
                 Err(e) => return skipped(&e.to_string()),
             };
-            if generation != ui.capture_gen.get() {
+            if generation != ui.capture_gen.get() || ui.capture_blocked() {
                 return;
             }
             let new = match cap {
                 Captured::Text { text, html } => NewItem::Text { text, html },
-                Captured::Files { uris } => NewItem::Files { uris },
+                Captured::Files { uris, copy } => {
+                    if copy && uris.iter().all(|u| u.starts_with("file:///")
+                        && !store::uri_to_path(u).contains(char::is_control))
+                    {
+                        ui.file_owner.set(ui.x.as_ref().and_then(|x| x.clipboard_owner().ok()).unwrap_or(0));
+                        *ui.copied_files.borrow_mut() = uris.clone();
+                        ui.update_file_shortcut();
+                    }
+                    NewItem::Files { uris }
+                }
                 Captured::Image { png } => {
                     let res = gio::spawn_blocking(move || {
                         clip::thumbnail(&png, thumb_h as u32).map(|t| (png, t))
@@ -1975,9 +2251,10 @@ impl Ui {
                     }
                 }
             };
-            if generation == ui.capture_gen.get() && ui.store.add(new, &source).is_ok() {
-                let _ = ui.store.trim(ui.cfg.borrow().max_items);
-                ui.dirty.set(true);
+            if !local && generation == ui.capture_gen.get() && !ui.capture_blocked() {
+                if ui.add_history(new, &source).is_err() {
+                    return ui.history_error("Не удалось сохранить запись в истории");
+                }
                 if ui.win.is_visible() {
                     ui.refresh();
                 }
@@ -1985,46 +2262,119 @@ impl Ui {
         });
     }
 
+    fn add_history(&self, item: NewItem, source: &str) -> Result<i64> {
+        let (id, _) = self.store.add_limited(item, source, self.cfg.borrow().max_items)?;
+        self.dirty.set(true);
+        Ok(id)
+    }
+
+    fn history_error(self: &Rc<Self>, message: &str) {
+        if self.win.is_visible() {
+            self.notify(message);
+        } else {
+            *self.skipped.borrow_mut() = Some(message.to_owned());
+        }
+    }
+
     fn set_clipboard(&self, provider: &gdk::ContentProvider) -> bool {
         let Some(display) = gdk::Display::default() else { return false };
         display.clipboard().set_content(Some(provider)).is_ok()
     }
 
+    fn paste_content(self: &Rc<Self>, id: i64, action: String) {
+        let Some(it) = self.item(id) else { return };
+        let Some(path) = file_content::local_path(&it.uris) else { return };
+        let cfg = self.cfg.borrow();
+        let limit = (cfg.max_image_mb.clamp(1.0, 500.0) * 1024.0 * 1024.0) as usize;
+        let langs = cfg.ocr_langs.clone();
+        drop(cfg);
+        let target = self.prev_window.get();
+        let generation = self.capture_gen.get();
+        let job = if action == "ocr" {
+            match self.start_ocr(true) {
+                Ok(job) => Some(job),
+                Err(reason) => return self.notify(reason),
+            }
+        } else {
+            self.cancel_window_ocr();
+            None
+        };
+        let session = self.session.get() + 1;
+        self.session.set(session);
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let worker = job.clone();
+            let result = gio::spawn_blocking(move || {
+                file_content::read(&path, &action, limit, &langs, worker.as_deref())
+            }).await;
+            if let Some(job) = job {
+                ui.ocr.take();
+                if job.cancelled() { return; }
+            }
+            if ui.session.get() != session || ui.capture_gen.get() != generation
+                || ui.prev_window.get() != target || !ui.win.is_visible() || !ui.win.is_active()
+                || ui.stack.visible_child_name().as_deref() != Some("list")
+                || ui.item(id).is_none_or(|current| current.uris != it.uris)
+                || ui.x.as_ref().is_some_and(|x| x.active_class() != "copyboard")
+            {
+                return;
+            }
+            let data = match result {
+                Ok(Ok(data)) => data,
+                Ok(Err(e)) => return ui.notify(&e.to_string()),
+                Err(_) => return ui.notify("Ошибка обработки файла"),
+            };
+            let kind = if matches!(data, Content::Png(_)) { Kind::Image } else { Kind::Text };
+            let Some(plan) = fmt::paste_plan(
+                kind, PasteFmt::Original, true, &ui.prev_class.borrow(), &ui.cfg.borrow(),
+            ) else { return };
+            let provider = match data {
+                Content::Text(out) => clip::provider_text(&out.text, out.html.as_deref()),
+                Content::Png(_) if plan.format == PasteFmt::ImagePath => {
+                    clip::provider_text(&fmt::file_paths(&it.uris, plan.quote_paths), None)
+                }
+                Content::Png(bytes) if plan.raw_png => gdk::ContentProvider::for_bytes(
+                    "image/png", &glib::Bytes::from_owned(bytes),
+                ),
+                Content::Png(bytes) => match clip::provider_image(bytes) {
+                    Ok(provider) => provider,
+                    Err(e) => return ui.notify(&e.to_string()),
+                },
+            };
+            if !ui.set_clipboard(&provider) {
+                return ui.notify("Не удалось занять буфер обмена");
+            }
+            ui.in_clipboard.set(None);
+            ui.toast.set_reveal_child(false);
+            ui.finish_item(id, plan.keys);
+        });
+    }
+
     /// Положить запись в буфер в нужном формате и (если надо) вставить.
     fn paste_item(self: &Rc<Self>, id: i64, f: PasteFmt, paste: bool) {
         let Some(it) = self.item(id) else { return };
-        let f = if it.kind == Kind::Image {
-            let cfg = self.cfg.borrow();
-            let path = paste && !cfg.terminal_image_ctrl_v && cfg.is_terminal(&self.prev_class.borrow());
-            match f {
-                PasteFmt::Plain => PasteFmt::ImagePath,
-                PasteFmt::Original if path => PasteFmt::ImagePath,
-                _ => f,
-            }
-        } else if f == PasteFmt::ImageLink {
-            return;
-        } else {
-            f
-        };
-        if !self.copy_item(&it, f, paste) {
-            return;
-        }
+        let Some(keys) = self.copy_item(&it, f, paste) else { return };
+        self.finish_item(id, keys);
+    }
+
+    fn finish_item(self: &Rc<Self>, id: i64, keys: PasteKeys) {
         if self.cfg.borrow().move_used_to_top {
-            let _ = self.store.touch(id);
-            self.dirty.set(true);
+            if self.store.touch(id).is_err() {
+                self.history_error("Не удалось обновить время записи");
+            } else {
+                self.dirty.set(true);
+            }
         }
-        self.finish(paste, it.kind == Kind::Image && f == PasteFmt::Original);
+        self.finish(keys);
     }
 
     /// Положить запись в буфер, окно не трогать. `paste` — сейчас будет вставка в прежнее окно.
-    fn copy_item(self: &Rc<Self>, it: &Item, f: PasteFmt, paste: bool) -> bool {
-        let id = it.id;
-        let to_terminal = paste && self.cfg.borrow().is_terminal(&self.prev_class.borrow());
+    fn copy_item(self: &Rc<Self>, it: &Item, f: PasteFmt, paste: bool) -> Option<PasteKeys> {
+        let plan = fmt::paste_plan(it.kind, f, paste, &self.prev_class.borrow(), &self.cfg.borrow())?;
+        let f = plan.format;
         let provider = match it.kind {
-            // в терминал файлы — строкой путей, как при перетаскивании
-            Kind::Files if to_terminal && f == PasteFmt::Original && self.cfg.borrow().terminal_quote_paths => {
-                let paths: Vec<String> = it.text.lines().filter(|l| !l.is_empty()).map(fmt::shell_quote).collect();
-                Some(clip::provider_text(&paths.join(" "), None))
+            Kind::Files if plan.quote_paths => {
+                Some(clip::provider_text(&fmt::file_paths(&it.uris, true), None))
             }
             Kind::Text => {
                 let out = fmt::text_for_paste(&it.text, it.html.as_deref(), f);
@@ -2047,21 +2397,24 @@ impl Ui {
                 }
                 _ => Some(clip::provider_files(&it.uris)),
             },
-            Kind::Image => match self.store.image(id) {
+            Kind::Image => match self.store.image(it.id) {
                 Ok(Some(png)) => match f {
                     PasteFmt::ImageFile | PasteFmt::ImagePath | PasteFmt::ImageLink => match save_png(&png) {
                         Ok(path) if f == PasteFmt::ImageLink => {
                             let link = format!("[Скриншот]({})", store::path_to_uri(&path));
                             Some(clip::provider_text(&link, None))
                         }
-                        Ok(path) if f == PasteFmt::ImagePath => Some(clip::provider_text(&path, None)),
+                        Ok(path) if f == PasteFmt::ImagePath => {
+                            let text = if plan.quote_paths { fmt::shell_quote(&path) } else { path };
+                            Some(clip::provider_text(&text, None))
+                        }
                         Ok(path) => Some(clip::provider_files(&[store::path_to_uri(&path)])),
                         Err(e) => {
                             self.toast(&format!("Не удалось сохранить: {e}"), None);
                             None
                         }
                     },
-                    _ if to_terminal => Some(gdk::ContentProvider::for_bytes(
+                    _ if plan.raw_png => Some(gdk::ContentProvider::for_bytes(
                         "image/png", &glib::Bytes::from_owned(png),
                     )),
                     _ => clip::provider_image(png).ok(),
@@ -2069,27 +2422,62 @@ impl Ui {
                 _ => None,
             },
         };
-        let Some(provider) = provider else { return false };
+        let provider = provider?;
         if !self.set_clipboard(&provider) {
             self.toast("Не удалось занять буфер обмена", None);
-            return false;
+            return None;
         }
-        self.in_clipboard.set(Some(id));
-        true
+        self.in_clipboard.set(Some(it.id));
+        Some(plan.keys)
     }
 
-    fn finish(&self, paste: bool, image: bool) {
+    fn finish(self: &Rc<Self>, keys: PasteKeys) {
         let target = self.prev_window.get();
-        let (terminal, auto) = {
-            let c = self.cfg.borrow();
-            (c.is_terminal(&self.prev_class.borrow()), c.auto_paste)
-        };
         self.hide();
-        if paste && auto {
-            // текст в терминал — Ctrl+Shift+V; картинку консольные агенты берут по Ctrl+V
-            let shift = terminal && !image;
-            x11::paste_into(target, shift);
+        let (Some(w), Some(x)) = (target, &self.x) else { return };
+        if keys == PasteKeys::CopyOnly {
+            return;
         }
+        let seq = self.paste_seq.get() + 1;
+        self.paste_seq.set(seq);
+        let generation = self.capture_gen.get();
+        let ui = self.clone();
+        let x = x.clone();
+        let owner = x.clipboard_owner();
+        glib::spawn_future_local(async move {
+            let send = async {
+                let owner = owner?;
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let mut focused = false;
+                if seq != ui.paste_seq.get() || generation != ui.capture_gen.get() {
+                    return Ok(false);
+                }
+                if x.active_class() == "copyboard" && ui.keep_open.is_active() {
+                    x.activate(w)?;
+                }
+                while Instant::now() < deadline {
+                    glib::timeout_future(Duration::from_millis(15)).await;
+                    if seq != ui.paste_seq.get() || generation != ui.capture_gen.get() {
+                        break;
+                    }
+                    match x.active_window() {
+                        Some(active) if active == w => {
+                            if focused && x.paste_ready()? {
+                                return x.send_paste(w, keys == PasteKeys::CtrlShiftV, owner);
+                            }
+                            focused = true;
+                        }
+                        Some(active) if !focused && x.wm_class(active) == "copyboard" => {}
+                        None if !focused => {}
+                        _ => break,
+                    }
+                }
+                Ok(false)
+            }.await;
+            if let Err(err) = send {
+                eprintln!("copyboard: вставка: {err}");
+            }
+        });
     }
 
     fn activate_selected(self: &Rc<Self>, f: PasteFmt) {
@@ -2112,20 +2500,20 @@ impl Ui {
         if items.is_empty() {
             return;
         }
-        let cfg = self.cfg.borrow();
-        let images = items.iter().all(|it| it.kind == Kind::Image) && cfg.terminal_image_ctrl_v;
-        let quote = !images && cfg.terminal_quote_paths && cfg.is_terminal(&self.prev_class.borrow());
-        drop(cfg);
-        if let Some(provider) = self.group_provider(&items, quote)
+        // Группа снимков экспортируется в файлы, даже если в ней нет текста.
+        let Some(plan) = fmt::paste_plan(
+            Kind::Files, PasteFmt::Original, true, &self.prev_class.borrow(), &self.cfg.borrow(),
+        ) else { return };
+        if let Some(provider) = self.group_provider(&items, plan.format == PasteFmt::Paths, plan.quote_paths)
             && self.set_clipboard(&provider)
         {
             self.in_clipboard.set(None);
-            self.finish(true, images);
+            self.finish(plan.keys);
         }
     }
 
-    fn group_provider(self: &Rc<Self>, items: &[Item], quote: bool) -> Option<gdk::ContentProvider> {
-        let result = clip::transfer(items, &self.cfg.borrow().separator(), quote, |id| {
+    fn group_provider(self: &Rc<Self>, items: &[Item], paths: bool, quote: bool) -> Option<gdk::ContentProvider> {
+        let result = clip::transfer(items, &self.cfg.borrow().separator(), paths, quote, |id| {
             let png = self.store.image(id)?.ok_or_else(|| anyhow::anyhow!("Снимок недоступен"))?;
             save_png(&png)
         });
@@ -2151,15 +2539,42 @@ impl Ui {
             return;
         }
         let text = texts.join(&self.cfg.borrow().separator());
-        if self.store.add(NewItem::Text { text, html: None }, "copyboard").is_ok() {
-            self.clear_selection();
-            self.refresh();
-            self.select_first();
-            self.toast(&format!("Объединено записей: {}", texts.len()), None);
+        if self.add_history(NewItem::Text { text, html: None }, "copyboard").is_err() {
+            return self.notify("Не удалось сохранить объединённую запись");
         }
+        self.clear_selection();
+        self.refresh();
+        self.select_first();
+        self.toast(&format!("Объединено записей: {}", texts.len()), None);
     }
 
     // ---------------- текст с картинок ----------------
+
+    fn start_ocr(self: &Rc<Self>, interactive: bool) -> Result<Arc<Job>, &'static str> {
+        if self.ocr.borrow().is_some() {
+            return Err("Распознавание уже выполняется");
+        }
+        let job = Arc::new(Job::default());
+        *self.ocr.borrow_mut() = Some((job.clone(), interactive));
+        if interactive {
+            self.notify("Распознаю текст… Esc — отменить");
+        }
+        Ok(job)
+    }
+
+    fn cancel_window_ocr(&self) -> bool {
+        if let Some((job, true)) = self.ocr.borrow().as_ref() {
+            job.cancel();
+            return true;
+        }
+        false
+    }
+
+    fn stop_ocr(&self) {
+        if let Some((job, _)) = self.ocr.borrow().as_ref() {
+            job.shutdown();
+        }
+    }
 
     /// Alt+V: выделенная картинка, а если выделен не картинка — первая видимая картинка.
     fn ocr_selected(self: &Rc<Self>, mode: Ocr) {
@@ -2176,62 +2591,72 @@ impl Ui {
 
     /// Распознать текст (в фоне), добавить его в историю и вставить / скопировать / открыть правку.
     fn ocr_item(self: &Rc<Self>, id: i64, mode: Ocr) {
-        let Some(it) = self.item(id) else { return };
-        if it.kind != Kind::Image {
-            self.toast("Это не картинка", None);
-            return;
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            if let Err(reason) = ui.run_ocr(id, mode).await {
+                ui.notify(reason);
+            }
+        });
+    }
+
+    async fn run_ocr(self: &Rc<Self>, id: i64, mode: Ocr) -> Result<(), &'static str> {
+        if self.ocr.borrow().is_some() {
+            return Err("Распознавание уже выполняется");
         }
-        let Ok(Some(png)) = self.store.image(id) else {
-            self.toast("Не удалось прочитать картинку", None);
-            return;
-        };
+        let png = self.store.image(id).map_err(|_| "ошибка чтения картинки")?
+            .ok_or("запись недоступна или это не картинка")?;
         let langs = self.cfg.borrow().ocr_langs.clone();
         let target = self.prev_window.get();
         let session = self.session.get();
         let generation = self.capture_gen.get();
-        self.notify("Распознаю текст…");
-        let ui = self.clone();
-        glib::spawn_future_local(async move {
-            let res = gio::spawn_blocking(move || crate::ocr::recognize(&png, &langs)).await;
-            match res {
-                Ok(Ok(text)) if !text.is_empty() => {
-                    match ui.store.add(NewItem::Text { text, html: None }, "текст с картинки") {
-                        Ok(new_id) => {
-                            ui.refresh();
-                            let current = mode == Ocr::Copy || (session == ui.session.get()
-                                && ui.prev_window.get() == target
-                                && ui.win.is_visible() && ui.win.is_active()
-                                && ui.stack.visible_child_name().as_deref() == Some("list")
-                                && ui.x.as_ref().is_some_and(|x| x.active_class() == "copyboard"));
-                            if generation != ui.capture_gen.get() || !current {
-                                ui.notify("Текст сохранён в истории");
-                                return;
-                            }
-                            match mode {
-                                Ocr::Paste => ui.paste_item(new_id, PasteFmt::Original, true),
-                                Ocr::Edit => {
-                                    let Some(it) = ui.item(new_id) else { return };
-                                    if !ui.copy_item(&it, PasteFmt::Original, false) {
-                                        return;
-                                    }
-                                    ui.open_editor(new_id);
-                                    ui.toast("Текст в буфере. Ctrl+S — сохранить правку и в буфер", None);
-                                }
-                                Ocr::Copy => {
-                                    if let Some(it) = ui.item(new_id) {
-                                        ui.copy_item(&it, PasteFmt::Original, false);
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => ui.toast(&format!("Ошибка: {e}"), None),
-                    }
-                }
-                Ok(Ok(_)) => ui.toast("Текст на картинке не найден", None),
-                Ok(Err(e)) => ui.toast(&e.to_string(), None),
-                Err(_) => ui.toast("Распознавание прервалось", None),
+        let job = self.start_ocr(mode != Ocr::Copy)?;
+        let worker = job.clone();
+        let result = gio::spawn_blocking(move || crate::ocr::recognize(&png, &langs, &worker)).await;
+        self.ocr.take();
+        if job.cancelled() {
+            return if mode == Ocr::Copy { Err("Распознавание отменено") } else { Ok(()) };
+        }
+        let text = match result {
+            Ok(Ok(text)) => text,
+            Ok(Err(e)) if mode != Ocr::Copy => {
+                if self.session.get() == session { self.notify(&e.to_string()); }
+                return Ok(());
             }
-        });
+            Ok(Err(e)) if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
+                return Err("истекло время распознавания"),
+            Ok(Err(_)) => return Err("ошибка OCR, проверьте Tesseract и языковые модели"),
+            Err(_) => return Err("распознавание прервалось"),
+        };
+        if text.is_empty() {
+            return Err("текст на картинке не найден");
+        }
+        let new_id = self.add_history(NewItem::Text { text, html: None }, "текст с картинки")
+            .map_err(|_| "не удалось сохранить текст в истории")?;
+        if self.win.is_visible() {
+            self.refresh();
+        }
+        let current = mode == Ocr::Copy || (session == self.session.get()
+            && self.prev_window.get() == target
+            && self.win.is_visible() && self.win.is_active()
+            && self.stack.visible_child_name().as_deref() == Some("list")
+            && self.x.as_ref().is_some_and(|x| x.active_class() == "copyboard"));
+        if generation != self.capture_gen.get() || !current {
+            return Err("вставка отменена, текст сохранён в истории");
+        }
+        let it = self.store.get(new_id).map_err(|_| "ошибка чтения истории")?
+            .ok_or("запись недоступна")?;
+        let keys = self.copy_item(&it, PasteFmt::Original, mode == Ocr::Paste)
+            .ok_or("не удалось скопировать текст")?;
+        match mode {
+            Ocr::Paste => self.finish_item(new_id, keys),
+            Ocr::Edit => {
+                self.open_editor(new_id);
+                self.toast("Текст в буфере. Ctrl+S — сохранить правку и в буфер", None);
+            }
+            Ocr::Copy => {}
+        }
+        Ok(())
     }
 
     // ---------------- удаление и отмена ----------------
@@ -2271,6 +2696,12 @@ impl Ui {
     }
 
     fn clear(self: &Rc<Self>) {
+        if let Err(e) = self.try_clear() {
+            self.notify(&format!("Ошибка: {e}"));
+        }
+    }
+
+    fn try_clear(self: &Rc<Self>) -> Result<()> {
         let leaving: Vec<gtk4::ListBoxRow> = {
             let items = self.items.borrow();
             self.visible_rows()
@@ -2278,8 +2709,8 @@ impl Ui {
                 .filter(|r| items.get(r.index() as usize).is_some_and(|i| !i.pinned))
                 .collect()
         };
-        match self.store.clear() {
-            Ok((Some(batch), n)) => {
+        match self.store.clear()? {
+            (Some(batch), n) => {
                 self.checked.borrow_mut().clear();
                 let ui = self.clone();
                 self.animate_out(leaving, move || ui.refresh());
@@ -2289,9 +2720,9 @@ impl Ui {
                     Some(Undo::Delete(batch)),
                 );
             }
-            Ok((None, _)) => self.notify("Удалять нечего"),
-            Err(e) => self.notify(&format!("Ошибка: {e}")),
+            (None, _) => self.notify("Удалять нечего"),
         }
+        Ok(())
     }
 
     /// Строки списка для записей `ids`.
@@ -2427,7 +2858,7 @@ impl Ui {
                 },
                 _ => NewItem::Text { text: text.clone(), html: None },
             };
-            self.store.add(new, "copyboard")
+            self.add_history(new, "copyboard")
         } else if text != it.text {
             let r = match it.kind {
                 Kind::Files => self.store.set_files(id, &text),
@@ -2439,7 +2870,7 @@ impl Ui {
         };
         let nid = match new_id {
             Ok(id) => id,
-            Err(e) => return fail(&format!("Не удалось сохранить: {e}")),
+            Err(_) => return fail("Не удалось сохранить запись"),
         };
         self.refresh();
         self.stack.set_visible_child_name("list");
@@ -2572,16 +3003,70 @@ impl Ui {
         }
     }
 
-    /// Сохранить настройки чуть позже (ползунки шлют много изменений).
+    fn report_config(&self, error: Option<ConfigError>) {
+        self.config_error.set(error);
+        if matches!(error, Some(ConfigError::Read | ConfigError::Invalid)) {
+            self.capture_gen.set(self.capture_gen.get() + 1);
+            self.copied_files.borrow_mut().clear();
+            self.update_file_shortcut();
+        }
+        self.config_notice.row.set_visible(error.is_some());
+        if let Some(err) = error {
+            self.config_notice.text.set_text(err.message());
+            eprintln!("copyboard: {}", err.message());
+        }
+    }
+
+    fn retry_config(self: &Rc<Self>) {
+        if self.config_error.get() == Some(ConfigError::Write) {
+            self.save_config();
+            return;
+        }
+        match Config::load() {
+            Err(e) => self.report_config(Some(e)),
+            Ok(cfg) => {
+                self.report_config(None);
+                self.replace_config(cfg);
+            }
+        }
+    }
+
+    fn replace_config(self: &Rc<Self>, cfg: Config) {
+        *self.cfg.borrow_mut() = cfg;
+        self.apply_wallpaper();
+        self.apply_style();
+        self.update_file_shortcut();
+        self.rebuild_list();
+        if let Some(old) = self.stack.child_by_name("settings") {
+            let visible = self.stack.visible_child_name().as_deref() == Some("settings");
+            self.stack.remove(&old);
+            self.stack.add_named(&settings::build(self), Some("settings"));
+            if visible {
+                self.stack.set_visible_child_name("settings");
+            }
+        }
+    }
+
+    fn save_config(&self) {
+        self.save_pending.set(false);
+        if matches!(self.config_error.get(), Some(ConfigError::Read | ConfigError::Invalid)) {
+            return;
+        }
+        self.report_config(self.cfg.borrow().save().err());
+    }
+
+    fn flush_config(&self) {
+        if self.save_pending.get() {
+            self.save_config();
+        }
+    }
+
     fn save_cfg_later(self: &Rc<Self>) {
-        if self.save_pending.replace(true) {
+        if self.config_error.get().is_some() || self.save_pending.replace(true) {
             return;
         }
         let ui = self.clone();
-        glib::timeout_add_local_once(Duration::from_millis(400), move || {
-            ui.save_pending.set(false);
-            ui.cfg.borrow().save();
-        });
+        glib::timeout_add_local_once(Duration::from_millis(400), move || ui.flush_config());
     }
 
     /// Миниатюры зависят от размеров — сбросить кэш и перестроить список.
@@ -2612,9 +3097,9 @@ fn export_preserves_destination_on_failure() -> Result<()> {
     let mut buf = std::io::Cursor::new(Vec::new());
     image::GrayImage::new(2, 2).write_to(&mut buf, image::ImageFormat::Png)?;
     let png = buf.into_inner();
-    let id = store.add(NewItem::Image {
+    let (id, _) = store.add_limited(NewItem::Image {
         png: png.clone(), thumb: png.clone(), width: 2, height: 2,
-    }, "")?;
+    }, "", 10)?;
     let item = store.list(false)?.remove(0);
     let dir = std::env::temp_dir().join(format!("export-{}-{}", std::process::id(), store::now()));
     fs::create_dir(&dir)?;

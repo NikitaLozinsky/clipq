@@ -13,12 +13,13 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # команды: copyboard [toggle|show|daemon|settings|clear|list|quit]
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # ~/.config, ~/.local/share
 dirs = "7"
 # активное окно, позиция курсора, нажатие Ctrl+V (XTest)
-x11rb = { version = "0.13", features = ["xtest", "xinput"] }
+x11rb = { version = "0.13", features = ["xtest", "xinput", "xfixes"] }
 # очередь команд из сокета в главный поток GTK
 async-channel = "2"
 # markdown → HTML / простой текст
