@@ -22,8 +22,8 @@ pub fn refresh(
     store: &Store,
     pinned: bool,
     checked: &mut BTreeSet<i64>,
-) -> Result<(Vec<Item>, BTreeSet<i64>)> {
-    let items = store.list(pinned)?;
+) -> Result<(Vec<store::Entry>, BTreeSet<i64>)> {
+    let items = store.index(pinned)?;
     let ids: BTreeSet<_> = items.iter().map(|i| i.id).collect();
     checked.retain(|id| ids.contains(id));
     Ok((items, ids))
@@ -69,84 +69,121 @@ pub fn prepare(store: &Store, it: &Item, plan: &PastePlan) -> Result<Payload> {
             ),
             _ => Payload::Files(it.uris.clone()),
         },
-        Kind::Image => {
-            let png = store
+        Kind::Image => Payload::Image(
+            store
                 .image(it.id)?
-                .ok_or_else(|| anyhow::anyhow!("Снимок недоступен"))?;
-            match f {
-                PasteFmt::ImageFile => Payload::Files(vec![store::path_to_uri(&save_png(&png)?)]),
-                PasteFmt::ImageLink => plain(format!(
-                    "[Скриншот]({})",
-                    store::path_to_uri(&save_png(&png)?)
-                )),
-                PasteFmt::ImagePath => {
-                    let path = save_png(&png)?;
-                    plain(if plan.quote_paths {
-                        fmt::shell_quote(&path)
-                    } else {
-                        path
-                    })
-                }
-                _ => Payload::Image(png),
-            }
-        }
+                .ok_or_else(|| anyhow::anyhow!("Снимок недоступен"))?,
+        ),
     })
 }
-pub fn save_png(png: &[u8]) -> Result<String> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Нет домашнего каталога"))?;
-    let path = screenshot(&home.join("Screenshots"), png)?;
-    path.into_os_string()
-        .into_string()
-        .map_err(|_| anyhow::anyhow!("Путь не в UTF-8"))
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+pub fn export(ids: Vec<i64>) -> Result<HashMap<i64, String>> {
+    static EXPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = EXPORT
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Экспорт уже выполняется"))?;
+    let store = Store::reader()?;
+    let dir = dirs::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Нет домашнего каталога"))?
+        .join("Screenshots");
+    let mut index = Screenshots::new(&dir)?;
+    let mut paths = HashMap::new();
+    for id in ids {
+        let png = store
+            .image(id)?
+            .ok_or_else(|| anyhow::anyhow!("Снимок недоступен"))?;
+        let path = index.save(&png)?;
+        paths.insert(
+            id,
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Путь не в UTF-8"))?,
+        );
+    }
+    anyhow::ensure!(
+        paths.values().all(|p| Path::new(p).is_file()),
+        "Файл снимка исчез"
+    );
+    Ok(paths)
 }
 
-fn screenshot(dir: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf> {
-    use std::fs;
-    use std::io::{ErrorKind, Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
+struct Screenshots<'a> {
+    dir: &'a Path,
+    candidates: HashMap<u64, Vec<PathBuf>>,
+}
 
-    fs::create_dir_all(dir)?;
-    // Flameshot уже сохранил снимок. Сравниваем содержимое, а не время создания.
-    let mut buffer = [0; 65536];
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-            && entry
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == png.len() as u64)
-            && let Ok(mut file) = fs::File::open(&path)
-            && png.chunks(buffer.len()).all(|chunk| {
-                let buf = &mut buffer[..chunk.len()];
-                file.read_exact(buf).is_ok() && buf == chunk
-            })
-        {
-            return Ok(path);
-        }
-    }
-    let now = store::now();
-    for n in 0..100 {
-        let path = dir.join(format!("copyboard-{}.png", now + n));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(png) {
-                    let _ = fs::remove_file(path);
-                    return Err(e.into());
-                }
-                return Ok(path);
+impl<'a> Screenshots<'a> {
+    fn new(dir: &'a Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let mut candidates = HashMap::<u64, Vec<PathBuf>>::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                && let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                candidates.entry(meta.len()).or_default().push(path);
             }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
         }
+        Ok(Self { dir, candidates })
     }
-    anyhow::bail!("Не удалось подобрать имя PNG")
+
+    fn save(&mut self, png: &[u8]) -> Result<PathBuf> {
+        let dir = self.dir;
+        let candidates = self.candidates.entry(png.len() as u64).or_default();
+        let mut buffer = [0; 65536];
+        for path in candidates.iter() {
+            if let Ok(mut file) = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                && file
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == png.len() as u64)
+                && png.chunks(buffer.len()).all(|chunk| {
+                    let buf = &mut buffer[..chunk.len()];
+                    file.read_exact(buf).is_ok() && buf == chunk
+                })
+                && matches!(file.read(&mut buffer[..1]), Ok(0))
+                && path.is_file()
+            {
+                return Ok(path.clone());
+            }
+        }
+        let now = store::now();
+        for n in 0..100000 {
+            let path = dir.join(format!("copyboard-{}.png", now + n));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(png) {
+                        let _ = fs::remove_file(path);
+                        return Err(e.into());
+                    }
+                    candidates.push(path.clone());
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("Не удалось подобрать имя PNG")
+    }
 }
 
 #[test]
@@ -156,15 +193,18 @@ fn screenshot_reuses_only_identical_files() -> Result<()> {
     std::fs::create_dir(&dir)?;
     let original = dir.join("первый снимок.png");
     std::fs::write(&original, b"abc")?;
-    assert_eq!(screenshot(&dir, b"abc")?, original);
-    let other = screenshot(&dir, b"xyz")?;
+    let mut index = Screenshots::new(&dir)?;
+    assert_eq!(index.save(b"abc")?, original);
+    let other = index.save(b"xyz")?;
     assert_ne!(original, other);
-    assert_eq!(screenshot(&dir, b"xyz")?, other);
+    assert_eq!(index.save(b"xyz")?, other);
     assert_eq!(std::fs::read(original)?, b"abc");
     let mut large = vec![0; 70_000];
-    let first = screenshot(&dir, &large)?;
+    let first = index.save(&large)?;
     large[69_999] = 1;
-    assert_ne!(screenshot(&dir, &large)?, first);
+    assert_ne!(index.save(&large)?, first);
+    std::fs::remove_file(&other)?;
+    assert_eq!(std::fs::read(index.save(b"xyz")?)?, b"xyz");
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -209,7 +249,10 @@ fn history_without_gtk() -> Result<()> {
     let (item, f) = copy_request(&store, &format!("{b} original")).unwrap();
     let plan = fmt::paste_plan(item.kind, f, false, "ghostty", &Config::default()).unwrap();
     assert!(plan.keys == fmt::PasteKeys::CopyOnly);
-    for i in [&item, items.iter().find(|i| i.id == b).unwrap()] {
+    let from_list = store
+        .get(items.iter().find(|i| i.id == b).unwrap().id)?
+        .unwrap();
+    for i in [&item, &from_list] {
         let Payload::Text(out) = prepare(&store, i, &plan)? else {
             panic!()
         };

@@ -20,7 +20,8 @@
   <a href="#english">English</a> · <a href="#files">File paste</a> · <a href="#architecture">Architecture</a> · <a href="#install">Installation</a><br>
   <a href="#русский">Русский</a> · <a href="#файлы">Вставка файлов</a> · <a href="#архитектура">Архитектура</a> · <a href="#setup">Установка</a>
 </p>
-<p align="center"><img src="docs/screenshots/main.png" width="540" alt="Copyboard clipboard history and search / История и поиск Copyboard"></p>
+<p align="center"><img src="docs/screenshots/main.png" width="48%" alt="Copyboard clipboard history and search / История и поиск Copyboard">
+<img src="docs/screenshots/settings.png" width="48%" alt="Appearance settings / Настройки оформления"></p>
 
 ## English
 
@@ -28,7 +29,7 @@
 
 Copyboard keeps a searchable history on your computer. Press **Super+V** after binding the shortcut, type a few words or an application class, then press **Enter**. The interface is in Russian. This guide covers Linux with X11 and bspwm.
 
-This guide covers [`master` since v0.5.0](https://github.com/NikitaLozinsky/clipq/compare/v0.5.0...master). Build from the branch for file actions, direct path paste and capture pause. The package still reports `0.5.0`.
+This guide covers [`master` since v0.5.0](https://github.com/NikitaLozinsky/clipq/compare/v0.5.0...master). Build from the branch for file actions, capture pause, storage limits and faster history browsing. The package still reports `0.5.0`.
 
 ### Features
 
@@ -43,18 +44,18 @@ This guide covers [`master` since v0.5.0](https://github.com/NikitaLozinsky/clip
 | Agents | Paste paths with **Ctrl+V** or choose file contents with **Super+V**. |
 | Privacy | Pause capture with **Ⅱ** for 5, 15 or 60 minutes or resume manually. |
 
+**Large histories.** With more than 96 entries, Copyboard builds cards in batches of 32 as you scroll. Search covers the full text and source of every active entry. With an empty search box, **Ctrl+A** selects all entries in the current filter, including those below the loaded cards. A new copy keeps your selected entry if it is still in history.
+
 ### Example
 
 Copy `notes.md` containing `**Build passed**` in Thunar. In an agent prompt, **Ctrl+V** inserts the local path. To share the contents, press **Super+V** and choose **Исходник** for `**Build passed**` or **С оформлением** for **Build passed** in an HTML editor. A plain text field receives `Build passed` with the latter option.
 
 <details>
-<summary>Paste menu, selection and settings</summary>
+<summary>Paste menu and selection</summary>
 
 ![Paste formats](docs/screenshots/menu.png)
 
 ![Multiple selection](docs/screenshots/multiselect.png)
-
-![Appearance settings](docs/screenshots/settings.png)
 
 </details>
 
@@ -75,7 +76,7 @@ flowchart LR
   G --> H[Target window]
 ```
 
-[Startup](src/main.rs) and [IPC](src/ipc.rs) feed the [window](src/ui/mod.rs). [Capture](src/clip.rs) checks exclusions, then files, text with optional HTML, images and HTML-only input. [Storage](src/store.rs) uses WAL and soft deletion. [Formatting](src/fmt.rs), [OCR](src/ocr.rs) and [X11](src/x11.rs) prepare the result and target the previous window. [Settings](src/ui/settings.rs) update [configuration](src/config.rs) and [CSS](src/ui/style.rs).
+[Startup](src/main.rs) and [IPC](src/ipc.rs) feed the [window](src/ui/mod.rs). [Capture](src/clip.rs) checks exclusions, then files, text with optional HTML, images and HTML-only input. [Storage](src/store.rs) uses WAL and soft deletion. [Commands](src/commands.rs) prepare clipboard data and restore selections by ID. [Formatting](src/fmt.rs), [OCR](src/ocr.rs) and [X11](src/x11.rs) prepare the result and target the previous window. [Settings](src/ui/settings.rs) update [configuration](src/config.rs) and [CSS](src/ui/style.rs).
 
 <a name="install"></a>
 
@@ -145,6 +146,8 @@ Click a file card to paste the file in a file manager or its path in an agent. F
 
 Use **Enter** for a clipboard image, **Shift+Enter** for its path and **Alt+Enter** for a Markdown link. Disable “Картинки в терминал через Ctrl+V” to make Enter send a path instead. For a PNG file, the image button then uses the original path without exporting another file. The image button on a screenshot card can switch from OCR to a link in settings. A group of images is exported as files or paths in copy order. Mixed selections include paths. Dragging can export PNG even if cancelled.
 
+[PNG export](src/ui/export.rs) runs in the background. Copyboard scans the Screenshots folder once per group and verifies matching files byte for byte. If you change the clipboard or leave the target window during preparation, Copyboard cancels the pending paste. Files already written remain on disk.
+
 For Ghostty, bind the physical V key in `~/.config/ghostty/config.ghostty` to keep shortcuts working across layouts.
 
 ```ini
@@ -208,6 +211,8 @@ Only one OCR job runs at a time. The recognition time limit is 45 seconds. Press
 
 The client waits 3 seconds for a reply (60 for OCR). A timeout leaves the outcome unknown. Check history before retrying `clear`. If no daemon is listening when the client connects, `clear` permanently deletes unpinned entries.
 
+**Socket protocol for scripts.** Send one UTF-8 line per connection to the daemon socket. The request must fit in 8192 bytes including LF and arrive within 3 seconds. Use `v1 ID COMMAND` with a positive decimal uint64 ID and one of `ping`, `hide`, `copy ITEM FORMAT`, `ocr ITEM` or `clear`. For example, `v1 42 ping` returns `v1 42 accepted` followed by `v1 42 done`. Only the final reply confirms execution. A refusal uses `v1 ID error CODE`. Use a unique ID per clear operation across all clients of a database. Retrying that clear with the same ID is safe even after a restart. Legacy CLI commands lack this guarantee.
+
 The first database open upgrades SQLite to schema 1 in one transaction. Existing IDs stay intact. New IDs increase even after clearing history. IDs deleted before the upgrade and above the largest surviving ID may be reused.
 
 | Format | Output |
@@ -241,7 +246,9 @@ The pause survives daemon restarts. On resume, Copyboard waits for the next clip
 
 A missing config starts with defaults. If the file is unreadable or invalid, automatic capture and settings writes stop to protect your exclusions and original file. Fix the file or its permissions and click **Повторить** to reload it, replacing temporary settings. After a write failure the same button retries saving your current changes.
 
-The history limit applies to new captures, merged entries, copies saved in the editor and OCR results. Pinned entries are excluded. If trimming fails, the addition is rolled back.
+**История на диске** in Settings shows active content, the pinned share and separate SQLite and WAL sizes. The count limit excludes pinned entries. The optional MiB budget includes them and defaults to 0 (off). It counts stored text, HTML, paths, URIs, source names, PNGs and thumbnails. External files stay untouched.
+
+Review the number and size of entries before applying. **Применить и удалить** permanently removes the oldest unpinned entries. **Отмена** discards the draft. SQLite may reuse pages without shrinking the file. Limits are checked when applied and when adding captures, merged items, editor copies or OCR results. If the new entry cannot fit alongside pinned data, the addition rolls back.
 
 Capture limits are 16 MiB for text or URI lists, 4 MiB for HTML and 25 MiB by default for PNG. Thumbnail and OCR checks limit dimensions to 16,384 pixels per side and the pixel budget to 128 MiB. GTK can allocate additional memory. If the clipboard changes while OCR runs on a history image, look for the result in history.
 
@@ -274,7 +281,7 @@ By default Copyboard disables GL and Vulkan when neither `GSK_RENDERER` nor `GDK
 
 Copyboard хранит историю на компьютере. Настройте **Super+V**, откройте окно, наберите несколько слов или класс приложения и нажмите **Enter**. Интерфейс на русском языке. Инструкция рассчитана на Linux с X11 и bspwm.
 
-Инструкция описывает [изменения в `master` после v0.5.0](https://github.com/NikitaLozinsky/clipq/compare/v0.5.0...master). Для кнопок на карточках файлов, прямой вставки путей и паузы записи соберите проект из ветки. Номер пакета пока остался `0.5.0`.
+Инструкция описывает [изменения в `master` после v0.5.0](https://github.com/NikitaLozinsky/clipq/compare/v0.5.0...master). Соберите проект из ветки, чтобы получить действия с файлами, паузу записи, лимиты хранения и ускоренное открытие истории. Номер пакета пока остался `0.5.0`.
 
 ### Возможности
 
@@ -289,18 +296,18 @@ Copyboard хранит историю на компьютере. Настрой�
 | Агенты | Вставить пути через **Ctrl+V** или выбрать содержимое файла через **Super+V**. |
 | Приватность | Кнопкой **Ⅱ** приостановить запись на 5, 15 или 60 минут либо до ручного возобновления. |
 
+**Большая история.** Если записей больше 96, Copyboard создаёт карточки по 32 по мере прокрутки. Поиск проверяет полный текст и источник каждой активной записи. При пустой строке поиска **Ctrl+A** выделяет все записи текущего фильтра, включая ещё не загруженные карточки. При новом копировании выбранная запись остаётся выделенной, пока она есть в истории.
+
 ### Пример
 
 Скопируйте в Thunar файл `notes.md` со строкой `**Сборка готова**`. В поле ввода агента **Ctrl+V** вставит локальный путь. Чтобы передать содержимое, нажмите **Super+V**. Кнопка **Исходник** вставит `**Сборка готова**`, а **С оформлением** — **Сборка готова** жирным шрифтом в HTML-редакторе или `Сборка готова` в обычном поле.
 
 <details>
-<summary>Меню вставки, выделение и настройки</summary>
+<summary>Меню вставки и выделение</summary>
 
 ![Форматы вставки](docs/screenshots/menu.png)
 
 ![Выделение нескольких записей](docs/screenshots/multiselect.png)
-
-![Настройки оформления](docs/screenshots/settings.png)
 
 </details>
 
@@ -321,7 +328,7 @@ flowchart LR
   G --> H[Окно назначения]
 ```
 
-[Запуск](src/main.rs) и [IPC](src/ipc.rs) связаны с [окном](src/ui/mod.rs). [Захват](src/clip.rs) проверяет исключения, затем файлы, текст с возможным HTML, картинки и HTML без текста. [Хранилище](src/store.rs) использует WAL и мягкое удаление. [Форматы](src/fmt.rs), [OCR](src/ocr.rs) и [X11](src/x11.rs) готовят результат и возвращают фокус предыдущему окну. [Настройки](src/ui/settings.rs) обновляют [конфигурацию](src/config.rs) и [CSS](src/ui/style.rs).
+[Запуск](src/main.rs) и [IPC](src/ipc.rs) связаны с [окном](src/ui/mod.rs). [Захват](src/clip.rs) проверяет исключения, затем файлы, текст с возможным HTML, картинки и HTML без текста. [Хранилище](src/store.rs) использует WAL и мягкое удаление. [Команды](src/commands.rs) готовят данные для вставки и сохраняют выделение по ID. [Форматы](src/fmt.rs), [OCR](src/ocr.rs) и [X11](src/x11.rs) готовят результат и возвращают фокус предыдущему окну. [Настройки](src/ui/settings.rs) обновляют [конфигурацию](src/config.rs) и [CSS](src/ui/style.rs).
 
 <a name="setup"></a>
 
@@ -400,6 +407,8 @@ Copyboard читает текущую версию файла при нажат�
 
 Для картинки из буфера нажмите **Enter**, для пути — **Shift+Enter**, для Markdown-ссылки — **Alt+Enter**. Отключите «Картинки в терминал через Ctrl+V», чтобы Enter передавал путь. В настройках кнопку OCR можно заменить на ссылку. Группа снимков экспортируется файлами или путями в порядке копирования. Смешанное выделение содержит пути. При перетаскивании PNG может сохраниться даже после отмены.
 
+[Экспорт PNG](src/ui/export.rs) работает в фоне. Copyboard просматривает каталог Screenshots один раз на группу и побайтно сверяет совпадения. При смене буфера или потере фокуса во время подготовки вставка отменяется. Уже сохранённые файлы остаются на диске.
+
 Если отключить «Картинки в терминал через Ctrl+V», кнопка «Картинка» у PNG-файла вставит в терминал исходный путь без создания копии.
 
 В Ghostty закрепите физическую клавишу V в `~/.config/ghostty/config.ghostty`, чтобы сочетания работали на разных раскладках.
@@ -465,6 +474,8 @@ copyboard hide
 
 Клиент ждёт ответа 3 секунды, для OCR — 60 секунд. После тайм-аута результат неизвестен. Проверьте историю перед повтором `clear`. Если при подключении нет запущенного демона, `clear` безвозвратно удаляет незакреплённые записи.
 
+**Протокол сокета для скриптов.** Передайте за 3 секунды одну строку UTF-8 на соединение, до 8192 байт вместе с LF. Формат — `v1 ID COMMAND`. ID — положительное десятичное число uint64. Доступны `ping`, `hide`, `copy ITEM FORMAT`, `ocr ITEM` и `clear`. Например, на `v1 42 ping` придёт `v1 42 accepted`, затем `v1 42 done`. Только второй ответ подтверждает выполнение. Отказ имеет вид `v1 ID error CODE`. Для каждой новой очистки выбирайте уникальный ID среди всех клиентов базы. Повтор той же очистки с прежним ID безопасен даже после перезапуска. Обычная команда CLI такой гарантии не даёт.
+
 При первом открытии Copyboard переводит базу на схему 1 в одной транзакции. Номера записей сохраняются. Новые ID растут даже после очистки. Номера, удалённые до обновления и превышающие наибольший сохранившийся ID, могут встретиться снова.
 
 | Формат | Результат |
@@ -498,7 +509,9 @@ copyboard hide
 
 При первом запуске без файла используются стандартные значения. Если config.json не читается или повреждён, автоматический захват и автосохранение отключаются, чтобы сохранить исходный файл и не пропустить исключения. Исправьте файл или права доступа и нажмите **Повторить**. Настройки из файла заменят временные. При ошибке записи та же кнопка повторно сохранит текущие изменения.
 
-Лимит истории действует при захвате, объединении, сохранении новой записи из редактора и распознавании текста. Закреплённые записи не учитываются. Если удалить лишние записи не удалось, добавление отменяется.
+В настройках **История на диске** показывает размер активных данных и долю закреплённых записей. Размеры базы SQLite и журнала WAL указаны отдельно. Закреплённые записи не входят в лимит количества, но занимают часть лимита в МиБ. По умолчанию он выключен (0). Учитываются текст, HTML, пути, URI, источники, PNG и миниатюры. Внешние файлы остаются на месте.
+
+Перед применением проверьте число и объём удаляемых записей. **Применить и удалить** безвозвратно удаляет самые старые незакреплённые записи. **Отмена** сбрасывает изменения. SQLite может использовать освободившиеся страницы повторно без уменьшения файла. Лимиты проверяются при применении, захвате, объединении, сохранении копии из редактора и добавлении результата OCR. Если новая запись вместе с закреплёнными не помещается, добавление отменяется.
 
 Лимиты захвата составляют 16 МиБ для текста и списков URI, 4 МиБ для HTML и по умолчанию 25 МиБ для PNG. Для миниатюр и OCR проверяются размеры до 16 384 пикселей на сторону и объём пикселей до 128 МиБ. GTK может выделить дополнительную память. Если во время OCR снимка из истории буфер изменился, ищите результат в истории.
 

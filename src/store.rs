@@ -26,6 +26,12 @@ impl Kind {
     }
 }
 
+pub struct Entry {
+    pub id: i64,
+    pub kind: Kind,
+    pub pinned: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     pub id: i64,
@@ -62,11 +68,16 @@ impl Search {
         }).collect())
     }
 
+    #[cfg(test)]
     pub fn matches(&self, item: &Item) -> bool {
+        self.contains(&item.text, &item.source)
+    }
+
+    fn contains(&self, text: &str, source: &str) -> bool {
         self.0.iter().all(|term| match term {
-            Ok(re) => re.is_match(&item.source) || re.is_match(&item.text),
+            Ok(re) => re.is_match(source) || re.is_match(text),
             // Очень длинное слово может превысить лимит компилятора regex.
-            Err(word) => item.source.to_lowercase().contains(word) || item.text.to_lowercase().contains(word),
+            Err(word) => source.to_lowercase().contains(word) || text.to_lowercase().contains(word),
         })
     }
 }
@@ -149,6 +160,11 @@ impl Store {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("copyboard")
             .join("history.db")
+    }
+
+    pub fn reader() -> Result<Self> {
+        let db = Connection::open_with_flags(Self::path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self { db })
     }
 
     pub fn open() -> Result<Self> {
@@ -292,6 +308,30 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    pub fn index(&self, pinned: bool) -> Result<Vec<Entry>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT id,kind,pinned FROM items WHERE deleted=0
+             ORDER BY CASE WHEN ?1 THEN pinned ELSE 0 END DESC, created DESC, id DESC")?;
+        let rows = st.query_map([pinned], |r| Ok(Entry {
+            id: r.get(0)?, kind: Kind::from_i64(r.get(1)?), pinned: r.get(2)?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn matches(&self, query: &Search) -> Result<Option<std::collections::HashSet<i64>>> {
+        if query.0.is_empty() { return Ok(None); }
+        let mut st = self.db.prepare_cached("SELECT id,text,source FROM items WHERE deleted=0")?;
+        let mut rows = st.query([])?;
+        let mut ids = std::collections::HashSet::new();
+        while let Some(r) = rows.next()? {
+            if query.contains(r.get_ref(1)?.as_str()?, r.get_ref(2)?.as_str()?) {
+                ids.insert(r.get(0)?);
+            }
+        }
+        Ok(Some(ids))
+    }
+
+    #[cfg(test)]
     pub fn list(&self, pinned_on_top: bool) -> Result<Vec<Item>> {
         self.select(pinned_on_top, None)
     }
@@ -303,7 +343,7 @@ impl Store {
     fn select(&self, pinned_on_top: bool, id: Option<i64>) -> Result<Vec<Item>> {
         let filter = if id.is_some() { " AND id = ?1" } else { "" };
         let order = if pinned_on_top { "pinned DESC, created DESC" } else { "created DESC" };
-        let mut st = self.db.prepare(&format!(
+        let mut st = self.db.prepare_cached(&format!(
             "SELECT id, kind, text, html, uris, thumb, width, height, size, source, created, pinned
              FROM items WHERE deleted = 0{filter} ORDER BY {order}"
         ))?;
@@ -677,7 +717,7 @@ fn search_follows_history() -> Result<()> {
     let text = "я".repeat(25_000) + "КодОшибки[42].Tail";
     let id = s.add(NewItem::Text { text: text.clone(), html: None }, "Ghostty")?;
     let query = Search::new("ОШИБКИ[42].ta HOST");
-    let found = || -> Result<bool> { Ok(s.list(false)?.iter().any(|it| query.matches(it))) };
+    let found = || -> Result<bool> { Ok(s.matches(&query)?.unwrap().contains(&id)) };
     assert!(found()?);
     assert!(Search::new("яяКо").matches(&s.get(id)?.unwrap()));
     assert!(!Search::new(".*").matches(&s.get(id)?.unwrap()));
@@ -719,5 +759,23 @@ fn compare_log_search() -> Result<()> {
     }
     eprintln!("FTS build {build:?}, scan x20 {scan:?}, FTS x20 {:?}", start.elapsed());
     assert_eq!(s.db.query_row("SELECT count(*) FROM logs WHERE logs MATCH 'ош'", [], |r| r.get::<_, i64>(0))?, 0);
+    Ok(())
+}
+
+#[test]
+fn index_tracks_pins_and_full_search() -> Result<()> {
+    let s = Store::open_at(":memory:".into())?;
+    for i in 0..130 {
+        s.add(NewItem::Text {text: format!("запись-{i:03}"), html: None}, "test")?;
+    }
+    let index = s.index(false)?;
+    assert_eq!(index.len(), 130);
+    let oldest = index.last().unwrap().id;
+    assert_eq!(oldest, 1);
+    assert!(s.matches(&Search::new("  "))?.is_none());
+    assert!(s.matches(&Search::new("ЗАПИСЬ-000 TEST"))?.unwrap().contains(&oldest));
+    s.set_pinned(&[oldest], true)?;
+    assert_eq!(s.index(true)?[0].id, oldest);
+    assert_eq!(s.index(false)?[0].id, 130);
     Ok(())
 }
