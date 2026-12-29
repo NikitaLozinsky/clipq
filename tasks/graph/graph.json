@@ -1,0 +1,541 @@
+{
+  "nodes": [
+    {
+      "id": "CB-001",
+      "title": "Сохранить возможность отмены после просмотра истории",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-002",
+      "title": "Сохранить правки и файлы при ошибке записи",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-003",
+      "title": "Сделать массовые изменения и отмену атомарными",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-004",
+      "title": "Ограничить расход памяти при чтении буфера",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-005",
+      "title": "Не вставлять запоздалый результат OCR в другое окно",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-006",
+      "title": "Собрать правила вставки в одном месте",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-007",
+      "title": "Вставлять текст, файлы и снимки одним сообщением агенту",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "S"
+    },
+    {
+      "id": "CB-008",
+      "title": "Воспроизводить вставку в Ghostty на двух раскладках",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-009",
+      "title": "Измерить скорость открытия и поиска на большой истории",
+      "status": "Можно начинать",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-010",
+      "title": "Загружать историю по мере просмотра",
+      "status": "Ждёт зависимостей",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-011",
+      "title": "Показывать размер истории и ограничивать её объём на диске",
+      "status": "Можно начинать",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-012",
+      "title": "Возвращать скриптам фактический результат команды",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-013",
+      "title": "Получать путь к снимку из скрипта без изменения буфера",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "A"
+    },
+    {
+      "id": "CB-014",
+      "title": "Приостанавливать запись истории на время работы с секретами",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-015",
+      "title": "Искать скриншоты по уже распознанному тексту",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "B"
+    },
+    {
+      "id": "CB-016",
+      "title": "Закрепление окна, перенос и групповая вставка",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-017",
+      "title": "Вставка файлов из Thunar в агенты",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-018",
+      "title": "Быстрые действия для файлов",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-019",
+      "title": "Сохранить уникальность ID между очистками",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-020",
+      "title": "Сбрасывать старый HTML при повторном копировании",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-021",
+      "title": "Отменять устаревшую автовставку",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-022",
+      "title": "Проверить быстрые повторы Ctrl+V с файлами",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-023",
+      "title": "Ограничить ожидание Tesseract",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-024",
+      "title": "Показывать ошибки настроек",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-025",
+      "title": "Применять лимиты и обрабатывать ошибки всех записей",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-026",
+      "title": "Проверять файл при открытии",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-027",
+      "title": "Ограничивать выборку CLI в SQLite",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-028",
+      "title": "Искать в конце длинных записей",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-029",
+      "title": "Убрать перебор Screenshots из потока GTK",
+      "status": "Можно начинать",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-030",
+      "title": "Объединить правила вставки файлов и PNG",
+      "status": "Выполнена",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-031",
+      "title": "Отделить команды приложения от GTK",
+      "status": "Можно начинать",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-032",
+      "title": "Описать файловые действия единым реестром",
+      "status": "Можно начинать",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-033",
+      "title": "Различать приложения внутри терминала",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "A"
+    },
+    {
+      "id": "CB-034",
+      "title": "Настроить профили получателей",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "S"
+    },
+    {
+      "id": "CB-035",
+      "title": "Просматривать запись по Space",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "A"
+    },
+    {
+      "id": "CB-036",
+      "title": "Извлекать текст PDF и DOCX",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "A"
+    },
+    {
+      "id": "CB-037",
+      "title": "Вставлять диапазоны таблиц",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "B"
+    },
+    {
+      "id": "CB-038",
+      "title": "Извлекать нужные фрагменты из файлов разработки",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "A"
+    },
+    {
+      "id": "CB-039",
+      "title": "Вставлять JPEG, WebP и SVG",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "B"
+    },
+    {
+      "id": "CB-040",
+      "title": "Копировать дерево каталога или архива",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "A"
+    },
+    {
+      "id": "CB-041",
+      "title": "Преобразовывать ссылки",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "B"
+    },
+    {
+      "id": "CB-042",
+      "title": "Фильтровать историю по полям",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "A"
+    },
+    {
+      "id": "CB-043",
+      "title": "Организовать записи по проектам",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "B"
+    },
+    {
+      "id": "CB-044",
+      "title": "Исключать приватные источники и пути",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "S"
+    },
+    {
+      "id": "CB-045",
+      "title": "Ограничить срок хранения истории",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "B"
+    },
+    {
+      "id": "CB-046",
+      "title": "Оценить шифрование локальной истории",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "B"
+    },
+    {
+      "id": "CB-047",
+      "title": "Оценить локальный MCP для агентов",
+      "status": "Можно начинать",
+      "category": "Необязательные",
+      "tier": "B"
+    },
+    {
+      "id": "CB-048",
+      "title": "Версионировать протокол локальных команд",
+      "status": "Можно начинать",
+      "category": "Ядро",
+      "tier": null
+    },
+    {
+      "id": "CB-049",
+      "title": "Выбирать содержимое и порядок контекста",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "A"
+    },
+    {
+      "id": "CB-050",
+      "title": "Предупреждать о секретах в контексте агента",
+      "status": "Ждёт зависимостей",
+      "category": "Необязательные",
+      "tier": "S"
+    }
+  ],
+  "edges": [
+    {
+      "source": "CB-007",
+      "target": "CB-006",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-010",
+      "target": "CB-009",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-011",
+      "target": "CB-003",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-013",
+      "target": "CB-012",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-015",
+      "target": "CB-005",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-019",
+      "target": "CB-003",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-021",
+      "target": "CB-006",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-022",
+      "target": "CB-017",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-023",
+      "target": "CB-005",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-025",
+      "target": "CB-003",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-026",
+      "target": "CB-018",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-029",
+      "target": "CB-002",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-030",
+      "target": "CB-017",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-030",
+      "target": "CB-018",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-030",
+      "target": "CB-021",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-030",
+      "target": "CB-022",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-031",
+      "target": "CB-030",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-032",
+      "target": "CB-018",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-034",
+      "target": "CB-030",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-034",
+      "target": "CB-033",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-035",
+      "target": "CB-032",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-036",
+      "target": "CB-032",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-037",
+      "target": "CB-032",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-038",
+      "target": "CB-032",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-039",
+      "target": "CB-032",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-040",
+      "target": "CB-032",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-042",
+      "target": "CB-028",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-043",
+      "target": "CB-019",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-044",
+      "target": "CB-014",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-045",
+      "target": "CB-011",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-046",
+      "target": "CB-019",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-047",
+      "target": "CB-012",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-047",
+      "target": "CB-019",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-048",
+      "target": "CB-012",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-049",
+      "target": "CB-007",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-049",
+      "target": "CB-032",
+      "type": "depends_on"
+    },
+    {
+      "source": "CB-050",
+      "target": "CB-007",
+      "type": "depends_on"
+    }
+  ]
+}
