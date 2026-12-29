@@ -1,10 +1,11 @@
 //! Окно истории: поиск, фильтры, карточки записей, выбор нескольких, правка, вставка.
 
+mod export;
 mod pause;
 mod settings;
 mod style;
 
-use crate::commands::{self, Payload, Undo, save_png};
+use crate::commands::{self, Payload, Undo};
 use crate::ocr::Job;
 use std::sync::Arc;
 use crate::clip::{self, Captured};
@@ -38,6 +39,9 @@ const FILTERS: [(Filter, &str, &str); 5] = [
     (Filter::Pinned, "★", "Закреплённые"),
 ];
 
+const PAGE: usize = 32;
+const SMALL: usize = 96;
+
 pub struct Ui {
     app: gtk4::Application,
     win: gtk4::ApplicationWindow,
@@ -51,7 +55,11 @@ pub struct Ui {
     file_repeats: Cell<u8>,
     paste_seq: Cell<u64>,
     ocr: RefCell<Option<(Arc<Job>, bool)>>,
-    items: RefCell<Vec<Item>>,
+    items: RefCell<Vec<store::Entry>>,
+    // Порядок строк GTK. Для длинной истории загружено только начало.
+    row_ids: RefCell<Vec<i64>>,
+    // В короткой истории при поиске прячем строки без пересоздания.
+    hidden: RefCell<std::collections::HashSet<i64>>,
     textures: RefCell<HashMap<i64, gdk::Texture>>,
     dirty: Cell<bool>,
 
@@ -559,6 +567,8 @@ impl Ui {
             ocr: RefCell::new(None),
             copied_files: RefCell::new(Vec::new()),
             items: RefCell::new(Vec::new()),
+            row_ids: RefCell::new(Vec::new()),
+            hidden: RefCell::default(),
             textures: RefCell::new(HashMap::new()),
             dirty: Cell::new(true),
             stack,
@@ -696,6 +706,15 @@ impl Ui {
             });
             return;
         }
+        if cmd == "copy" {
+            let ui = self.clone();
+            let args = client_exe.to_owned();
+            glib::spawn_future_local(async move {
+                let result = ui.cli_copy(&args).await;
+                if let Some(reply) = reply { reply.finish(result); }
+            });
+            return;
+        }
         let result = match cmd {
             "toggle" => {
                 if self.keep_open.is_active() {
@@ -721,7 +740,6 @@ impl Ui {
                 self.app.quit();
                 Ok(())
             }
-            "copy" => self.cli_copy(client_exe),
             "ping" => Ok(()),
             _ => Err("неизвестная команда или неверные аргументы"),
         };
@@ -730,10 +748,10 @@ impl Ui {
         }
     }
 
-    fn cli_copy(self: &Rc<Self>, args: &str) -> Result<(), &'static str> {
+    async fn cli_copy(self: &Rc<Self>, args: &str) -> Result<(), &'static str> {
         let (item, f) = commands::copy_request(&self.store, args)?;
         let id = item.id;
-        self.copy_item(&item, f, false).ok_or("не удалось скопировать запись")?;
+        self.deliver(&item, f, false, false).await.ok_or("не удалось скопировать запись")?;
         self.finish_item(id, PasteKeys::CopyOnly);
         Ok(())
     }
@@ -789,7 +807,11 @@ impl Ui {
         }
         self.checked.borrow_mut().clear();
         self.anchor.set(None);
-        self.search.set_text("");
+        if !self.search.text().is_empty() {
+            self.search.set_text("");
+            *self.query.borrow_mut() = store::Search::default();
+            self.on_filter_changed();
+        }
         self.filter_btns[0].set_active(true);
         self.stack.set_visible_child_name(page);
         self.select_first();
@@ -820,6 +842,9 @@ impl Ui {
         }
         self.cancel_window_ocr();
         self.win.set_visible(false);
+        if self.items.borrow().len() > SMALL && self.chips.borrow().len() > PAGE {
+            self.dirty.set(true);
+        }
         self.wall.set_file(gio::File::NONE);
         self.stack.set_visible_child_name("list");
         self.was_active.set(false);
@@ -942,7 +967,17 @@ impl Ui {
         }
 
         let ui = self.clone();
-        self.list.set_filter_func(move |row| ui.row_visible(row));
+        self.scroll.vadjustment().connect_value_changed(move |adj| {
+            if adj.value() > 0.0 && adj.value() + adj.page_size() * 2.0 >= adj.upper() {
+                let loaded = ui.chips.borrow().len();
+                if loaded < ui.row_ids.borrow().len() {
+                    ui.append_until(loaded + PAGE);
+                    ui.sync_checked();
+                }
+            }
+        });
+        let ui = self.clone();
+        self.list.set_filter_func(move |r| ui.id_at(r.index()).is_some_and(|id| !ui.hidden.borrow().contains(&id)));
         let ui = self.clone();
         self.list.connect_row_activated(move |_, row| {
             if let Some(id) = ui.id_at(row.index()) {
@@ -1293,6 +1328,10 @@ impl Ui {
     // ---------------- список ----------------
 
     fn refresh(self: &Rc<Self>) {
+        self.reload(None);
+    }
+
+    fn reload(self: &Rc<Self>, added: Option<i64>) {
         let keep = self.selected_id();
         let (items, ids) = match commands::refresh(
             &self.store, self.cfg.borrow().pinned_on_top, &mut self.checked.borrow_mut(),
@@ -1305,29 +1344,90 @@ impl Ui {
         };
         self.textures.borrow_mut().retain(|id, _| ids.contains(id));
         *self.items.borrow_mut() = items;
-        self.list.remove_all();
-        self.chips.borrow_mut().clear();
-        let items = self.items.borrow();
-        for it in items.iter() {
-            let row = self.build_row(it);
+        self.dirty.set(false);
+        self.render(keep, added, !self.win.is_visible());
+    }
+
+    fn append_until(self: &Rc<Self>, end: usize) {
+        let start = self.chips.borrow().len();
+        for &id in self.row_ids.borrow().iter().take(end).skip(start) {
+            let Some(item) = self.item(id) else { break };
+            let row = self.build_row(&item);
             self.list.append(&row);
         }
-        self.dirty.set(false);
-        self.list.invalidate_filter();
-        let restored = keep.and_then(|id| {
-            let idx = items.iter().position(|i| i.id == id)?;
-            let row = self.list.row_at_index(idx as i32)?;
-            row.is_child_visible().then(|| self.list.select_row(Some(&row)))
+    }
+
+    fn render(self: &Rc<Self>, keep: Option<i64>, added: Option<i64>, reset: bool) {
+        let hits = match self.store.matches(&self.query.borrow()) {
+            Ok(hits) => hits,
+            Err(e) => return self.notify(&format!("Ошибка поиска: {e}")),
+        };
+        let small = self.items.borrow().len() <= SMALL;
+        let mut hidden = std::collections::HashSet::new();
+        let ids: Vec<_> = self.items.borrow().iter().filter(|i| {
+            let kind = match self.filter.get() {
+                Filter::All => true,
+                Filter::Text => i.kind == Kind::Text,
+                Filter::Images => i.kind == Kind::Image,
+                Filter::Files => i.kind == Kind::Files,
+                Filter::Pinned => i.pinned,
+            };
+            let visible = kind && hits.as_ref().is_none_or(|set| set.contains(&i.id));
+            if small && !visible { hidden.insert(i.id); }
+            small || visible
+        }).map(|i| i.id).collect();
+        self.hidden.replace(hidden);
+        let selected = keep.filter(|id| !self.hidden.borrow().contains(id)).and_then(|id| ids.iter().position(|&i| i == id));
+        let loaded = self.chips.borrow().len();
+        let old = self.row_ids.replace(ids);
+        let adj = self.scroll.vadjustment();
+        let top = self.list.row_at_y(adj.value() as i32);
+        let anchor = top.filter(|_| adj.value() > 0.0).and_then(|r| Some((*old.get(r.index() as usize)?, r.compute_bounds(&self.list)?.y() as f64 - adj.value())));
+        // Частый случай: новая копия перед неизменившимися карточками.
+        let prepend = added.filter(|id| loaded > 0 && {
+            let ids = self.row_ids.borrow();
+            ids.first() == Some(id) && !old.contains(id)
+                && ids.get(1..=loaded) == old.get(..loaded)
         });
-        if restored.is_none() {
+        if reset && small && old == *self.row_ids.borrow() && loaded == old.len() && self.win.is_visible() {
+            self.list.invalidate_filter();
+        } else if let Some(it) = prepend.and_then(|id| self.item(id)) {
+            let row = self.build_row(&it);
+            self.chips.borrow_mut().rotate_right(1);
+            self.list.prepend(&row);
+            if !small && loaded >= PAGE && selected != Some(loaded)
+                && let Some(last) = self.list.row_at_index(loaded as i32)
+            {
+                self.list.remove(&last);
+                self.chips.borrow_mut().pop();
+            }
+        } else {
+            self.list.remove_all();
+            self.chips.borrow_mut().clear();
+            let end = if small { SMALL } else if reset { PAGE } else { loaded.max(PAGE).max(selected.unwrap_or(0)+1) };
+            self.append_until(end);
+        }
+        if let Some(row) = selected.and_then(|n| self.list.row_at_index(n as i32)) {
+            self.list.select_row(Some(&row));
+        } else {
             self.select_first();
         }
-        drop(items);
-        // После создания текстур сжатые миниатюры остаются только в SQLite.
-        for item in self.items.borrow_mut().iter_mut() {
-            item.thumb = None;
-        }
         self.sync_checked();
+        if !reset && let Some((id, offset)) = anchor
+            && let Some(pos) = self.row_ids.borrow().iter().position(|&i| i == id)
+            && let Some(row) = self.list.row_at_index(pos as i32) {
+            let allocated = Cell::new(false);
+            self.list.add_tick_callback(move |list, _| {
+                if !allocated.replace(true) {
+                    list.queue_draw();
+                    return glib::ControlFlow::Continue;
+                }
+                if row.parent().is_some() && let Some(b) = row.compute_bounds(list) {
+                    adj.set_value(b.y() as f64 - offset);
+                }
+                glib::ControlFlow::Break
+            });
+        }
     }
 
     fn build_row(self: &Rc<Self>, it: &Item) -> gtk4::ListBoxRow {
@@ -1645,7 +1745,7 @@ impl Ui {
         let ui = self.clone();
         drag.connect_prepare(move |source, _, _| {
             let items = if ui.checked.borrow().contains(&id) {
-                ui.checked_items()
+                ui.checked_items()?
             } else {
                 vec![ui.item(id)?]
             };
@@ -1654,7 +1754,12 @@ impl Ui {
                 return Some(clip::provider_text(&it.text, it.html.as_deref()));
             }
             source.set_icon(ui.textures.borrow().get(&id), 8, 8);
-            ui.group_provider(&items, false, false)
+            let sep = ui.cfg.borrow().separator();
+            if items.iter().any(|i| i.kind == Kind::Image) {
+                Some(export::drag(items, sep))
+            } else {
+                export::group(&items, &sep, false, false, &HashMap::new()).ok()
+            }
         });
         row.add_controller(drag);
         row
@@ -1678,7 +1783,14 @@ impl Ui {
             tw as usize * 4,
         )
         .upcast();
-        self.textures.borrow_mut().insert(it.id, tex.clone());
+        let mut cache = self.textures.borrow_mut();
+        let bytes = |t: &gdk::Texture| t.width() as usize * t.height() as usize * 4;
+        let mut used = bytes(&tex) + cache.values().map(bytes).sum::<usize>();
+        while used > 8 * 1024 * 1024 {
+            let Some(&key) = cache.keys().next() else { break };
+            used -= bytes(&cache.remove(&key).unwrap());
+        }
+        if used <= 8 * 1024 * 1024 { cache.insert(it.id, tex.clone()); }
         Some(tex)
     }
 
@@ -1765,30 +1877,9 @@ impl Ui {
         }
     }
 
-    fn row_visible(&self, row: &gtk4::ListBoxRow) -> bool {
-        let items = self.items.borrow();
-        let Some(it) = items.get(row.index() as usize) else { return false };
-        let ok = match self.filter.get() {
-            Filter::All => true,
-            Filter::Text => it.kind == Kind::Text,
-            Filter::Images => it.kind == Kind::Image,
-            Filter::Files => it.kind == Kind::Files,
-            Filter::Pinned => it.pinned,
-        };
-        if !ok {
-            return false;
-        }
-        self.query.borrow().matches(it)
-    }
-
-    fn on_filter_changed(&self) {
-        self.list.invalidate_filter();
-        let sel_ok = self.list.selected_row().map(|r| r.is_child_visible()).unwrap_or(false);
-        if !sel_ok {
-            self.select_first();
-        }
+    fn on_filter_changed(self: &Rc<Self>) {
+        self.render(self.selected_id(), None, true);
         self.scroll.vadjustment().set_value(0.0);
-        self.update_counts();
     }
 
     fn cycle_filter(&self, d: i32) {
@@ -1810,7 +1901,7 @@ impl Ui {
     }
 
     fn visible_ids(&self) -> Vec<i64> {
-        self.visible_rows().iter().filter_map(|r| self.id_at(r.index())).collect()
+        self.row_ids.borrow().iter().copied().filter(|id| !self.hidden.borrow().contains(id)).collect()
     }
 
     fn select_first(&self) {
@@ -1820,7 +1911,13 @@ impl Ui {
         }
     }
 
-    fn move_selection(&self, delta: i32) -> glib::Propagation {
+    fn move_selection(self: &Rc<Self>, delta: i32) -> glib::Propagation {
+        if let Some(row) = self.list.selected_row()
+            && row.index()+delta >= self.chips.borrow().len() as i32 {
+            let loaded = self.chips.borrow().len();
+            self.append_until(loaded + PAGE);
+            self.sync_checked();
+        }
         let rows = self.visible_rows();
         if rows.is_empty() {
             return glib::Propagation::Stop;
@@ -1850,11 +1947,14 @@ impl Ui {
     }
 
     fn id_at(&self, idx: i32) -> Option<i64> {
-        self.items.borrow().get(idx as usize).map(|i| i.id)
+        self.row_ids.borrow().get(idx as usize).copied()
     }
 
     fn item(&self, id: i64) -> Option<Item> {
-        self.items.borrow().iter().find(|i| i.id == id).cloned()
+        self.store.get(id).unwrap_or_else(|e| {
+            eprintln!("copyboard: ошибка чтения записи: {e}");
+            None
+        })
     }
 
     fn selected_id(&self) -> Option<i64> {
@@ -1875,7 +1975,7 @@ impl Ui {
 
     fn update_counts(&self) {
         let total = self.items.borrow().len() as i64;
-        let shown = self.visible_rows().len() as i64;
+        let shown = (self.row_ids.borrow().len() - self.hidden.borrow().len()) as i64;
         let word = fmt::plural(total, "запись", "записи", "записей");
         self.count_label.set_text(&if shown == total {
             format!("{total} {word}")
@@ -1889,11 +1989,11 @@ impl Ui {
     /// Подсветить выделенные строки и показать панель действий.
     fn sync_checked(&self) {
         let checked = self.checked.borrow().clone();
-        let items = self.items.borrow();
+        let items = self.row_ids.borrow();
         let chips = self.chips.borrow();
         let mut i = 0;
         while let Some(row) = self.list.row_at_index(i) {
-            let on = items.get(i as usize).map(|it| checked.contains(&it.id)).unwrap_or(false);
+            let on = items.get(i as usize).map(|it| checked.contains(it)).unwrap_or(false);
             if on {
                 row.add_css_class("checked");
             } else {
@@ -2236,11 +2336,12 @@ impl Ui {
                 }
             };
             if !local && generation == ui.capture_gen.get() && !ui.capture_blocked() {
-                if let Err(err) = ui.add_history(new, &source) {
-                    return ui.history_error(&format!("Запись не сохранена. {err}"));
-                }
+                let id = match ui.add_history(new, &source) {
+                    Ok(id) => id,
+                    Err(err) => return ui.history_error(&format!("Запись не сохранена. {err}")),
+                };
                 if ui.win.is_visible() {
-                    ui.refresh();
+                    ui.reload(Some(id));
                 }
             }
         });
@@ -2342,8 +2443,12 @@ impl Ui {
     /// Положить запись в буфер в нужном формате и (если надо) вставить.
     fn paste_item(self: &Rc<Self>, id: i64, f: PasteFmt, paste: bool) {
         let Some(it) = self.item(id) else { return };
-        let Some(keys) = self.copy_item(&it, f, paste) else { return };
-        self.finish_item(id, keys);
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            if let Some(keys) = ui.deliver(&it, f, paste, true).await {
+                ui.finish_item(id, keys);
+            }
+        });
     }
 
     fn finish_item(self: &Rc<Self>, id: i64, keys: PasteKeys) {
@@ -2355,6 +2460,27 @@ impl Ui {
             }
         }
         self.finish(keys);
+    }
+
+    async fn deliver(self: &Rc<Self>, it: &Item, f: PasteFmt, paste: bool, interactive: bool) -> Option<PasteKeys> {
+        let plan = fmt::paste_plan(it.kind, f, paste, &self.prev_class.borrow(), &self.cfg.borrow())?;
+        if it.kind != Kind::Image || !matches!(plan.format, PasteFmt::ImageFile | PasteFmt::ImagePath | PasteFmt::ImageLink) {
+            return self.copy_item(it, f, paste);
+        }
+        let paths = match self.paths(std::slice::from_ref(it), interactive).await {
+            Ok(paths) => paths,
+            Err(e) => { self.notify(&e.to_string()); return None; }
+        };
+        let path = paths.get(&it.id)?;
+        let provider = match plan.format {
+            PasteFmt::ImageLink => clip::provider_text(&format!("[Скриншот]({})", store::path_to_uri(path)), None),
+            PasteFmt::ImagePath if plan.quote_paths => clip::provider_text(&fmt::shell_quote(path), None),
+            PasteFmt::ImagePath => clip::provider_text(path, None),
+            _ => clip::provider_files(&[store::path_to_uri(path)]),
+        };
+        if !self.set_clipboard(&provider) { self.notify("Не удалось занять буфер обмена"); return None; }
+        self.in_clipboard.set(Some(it.id));
+        Some(plan.keys)
     }
 
     /// Положить запись в буфер, окно не трогать. `paste` — сейчас будет вставка в прежнее окно.
@@ -2436,16 +2562,20 @@ impl Ui {
     }
 
     /// Выбранные записи в порядке копирования (старые первыми).
-    fn checked_items(&self) -> Vec<Item> {
+    fn checked_items(&self) -> Option<Vec<Item>> {
         let checked = self.checked.borrow();
-        let mut v: Vec<Item> =
-            self.items.borrow().iter().filter(|i| checked.contains(&i.id)).cloned().collect();
+        let mut v: Vec<_> = checked.iter().map(|&id| {
+            let mut it = self.item(id)?;
+            it.thumb = None;
+            if checked.len() > 1 { it.html = None; }
+            Some(it)
+        }).collect::<Option<_>>()?;
         v.sort_by_key(|i| (i.created, i.id));
-        v
+        Some(v)
     }
 
     fn paste_joined(self: &Rc<Self>) {
-        let items = self.checked_items();
+        let Some(items) = self.checked_items() else { return self.notify("Запись недоступна") };
         if items.is_empty() {
             return;
         }
@@ -2453,31 +2583,28 @@ impl Ui {
         let Some(plan) = fmt::paste_plan(
             Kind::Files, PasteFmt::Original, true, &self.prev_class.borrow(), &self.cfg.borrow(),
         ) else { return };
-        if let Some(provider) = self.group_provider(&items, plan.format == PasteFmt::Paths, plan.quote_paths)
-            && self.set_clipboard(&provider)
-        {
-            self.in_clipboard.set(None);
-            self.finish(plan.keys);
-        }
-    }
-
-    fn group_provider(self: &Rc<Self>, items: &[Item], paths: bool, quote: bool) -> Option<gdk::ContentProvider> {
-        let result = clip::transfer(items, &self.cfg.borrow().separator(), paths, quote, |id| {
-            let png = self.store.image(id)?.ok_or_else(|| anyhow::anyhow!("Снимок недоступен"))?;
-            save_png(&png)
-        });
-        match result {
-            Ok(clip::Transfer::Files(uris)) => Some(clip::provider_files(&uris)),
-            Ok(clip::Transfer::Text(text)) => Some(clip::provider_text(&text, None)),
-            Err(e) => {
-                self.toast(&format!("Не удалось подготовить файлы: {e}"), None);
-                None
+        let ui = self.clone();
+        let sep = self.cfg.borrow().separator();
+        glib::spawn_future_local(async move {
+            let result = ui.paths(&items, true).await.and_then(|files| {
+                let checked = ui.checked.borrow();
+                anyhow::ensure!(checked.len() == items.len() && items.iter().all(|it| checked.contains(&it.id)),
+                    "Экспорт отменён — выделение изменилось");
+                export::group(&items, &sep, plan.format == PasteFmt::Paths, plan.quote_paths, &files)
+            });
+            match result {
+                Ok(provider) if ui.set_clipboard(&provider) => {
+                    ui.in_clipboard.set(None);
+                    ui.finish(plan.keys);
+                }
+                Ok(_) => ui.notify("Не удалось занять буфер обмена"),
+                Err(e) => ui.notify(&e.to_string()),
             }
-        }
+        });
     }
 
     fn merge_checked(self: &Rc<Self>) {
-        let items = self.checked_items();
+        let Some(items) = self.checked_items() else { return self.notify("Запись недоступна") };
         if items.iter().any(|it| it.kind == Kind::Image) {
             self.toast("Для картинок выберите «Вставить вместе»", None);
             return;
@@ -2527,7 +2654,8 @@ impl Ui {
 
     /// Alt+V: выделенная картинка, а если выделен не картинка — первая видимая картинка.
     fn ocr_selected(self: &Rc<Self>, mode: Ocr) {
-        let is_image = |id: i64| self.item(id).map(|i| i.kind == Kind::Image).unwrap_or(false);
+        let images: BTreeSet<_> = self.items.borrow().iter().filter(|i| i.kind == Kind::Image).map(|i| i.id).collect();
+        let is_image = |id: i64| images.contains(&id);
         let id = self
             .selected_id()
             .filter(|&id| is_image(id))
@@ -2652,10 +2780,10 @@ impl Ui {
 
     fn try_clear(self: &Rc<Self>, request: Option<u64>) -> Result<()> {
         let leaving: Vec<gtk4::ListBoxRow> = {
-            let items = self.items.borrow();
+            let pinned: BTreeSet<_> = self.items.borrow().iter().filter(|i| i.pinned).map(|i|i.id).collect();
             self.visible_rows()
                 .into_iter()
-                .filter(|r| items.get(r.index() as usize).is_some_and(|i| !i.pinned))
+                .filter(|r| self.id_at(r.index()).is_some_and(|id| !pinned.contains(&id)))
                 .collect()
         };
         let result = commands::clear(&self.store, &mut self.checked.borrow_mut(), request)?;
@@ -2676,11 +2804,11 @@ impl Ui {
 
     /// Строки списка для записей `ids`.
     fn rows_of(&self, ids: &[i64]) -> Vec<gtk4::ListBoxRow> {
-        let items = self.items.borrow();
+        let items = self.row_ids.borrow();
         items
             .iter()
             .enumerate()
-            .filter(|(_, i)| ids.contains(&i.id))
+            .take(self.chips.borrow().len()).filter(|(_, i)| ids.contains(i))
             .filter_map(|(n, _)| self.list.row_at_index(n as i32))
             .collect()
     }
@@ -2837,7 +2965,8 @@ impl Ui {
         let ids = self.targets();
         let mut old = Vec::new();
         let mut edits = Vec::new();
-        for it in self.items.borrow().iter().filter(|i| ids.contains(&i.id) && i.kind == Kind::Text) {
+        for entry in self.items.borrow().iter().filter(|i| ids.contains(&i.id) && i.kind == Kind::Text) {
+            let Some(it) = self.item(entry.id) else { return self.notify("Запись недоступна") };
             let new = op.apply(&it.text);
             if new != it.text {
                 edits.push((it.id, new, None));
@@ -2884,7 +3013,8 @@ impl Ui {
         };
         let mut edits = Vec::new();
         let (mut total, mut old) = (0usize, Vec::new());
-        for it in self.items.borrow().iter().filter(|i| ids.contains(&i.id) && i.kind == Kind::Text) {
+        for entry in self.items.borrow().iter().filter(|i| ids.contains(&i.id) && i.kind == Kind::Text) {
+            let Some(it) = self.item(entry.id) else { return self.notify("Запись недоступна") };
             let (new, n) = replace(&it.text);
             if new != it.text {
                 total += n;
