@@ -192,6 +192,7 @@ pub struct Config {
 
     // --- Поведение ---
     pub max_items: usize,
+    pub history_mib: u32,
     pub store_images: bool,
     /// Картинки больше этого (МБ, PNG) не сохраняются.
     pub max_image_mb: f64,
@@ -269,6 +270,7 @@ impl Default for Config {
             place_delete: None,
             show_hints: true,
             max_items: 500,
+            history_mib: 0,
             store_images: true,
             max_image_mb: 25.0,
             auto_paste: true,

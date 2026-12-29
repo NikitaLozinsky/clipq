@@ -3,6 +3,7 @@
 //! Удаление «мягкое»: строки помечаются номером пакета (`deleted`), чтобы последнее
 //! удаление можно было отменить. Старые пакеты стираются при следующем удалении и при запуске демона.
 
+mod limits;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -276,22 +277,6 @@ impl Store {
         Ok(self.db.last_insert_rowid())
     }
 
-    /// Вставка и удаление лишних записей фиксируются вместе. Возвращает ID и число удалённых.
-    pub fn add_limited(&self, item: NewItem, source: &str, limit: usize) -> Result<(i64, usize)> {
-        anyhow::ensure!(limit > 0, "Нулевой лимит истории");
-        let tx = self.db.unchecked_transaction()?;
-        let id = self.add(item, source)?;
-        // При совпадении времени или переводе часов сохраняем только что добавленную запись.
-        let removed = tx.execute(
-            "DELETE FROM items WHERE id IN (
-                 SELECT id FROM items WHERE pinned = 0 AND deleted = 0
-                 ORDER BY (id = ?1) DESC, created DESC, id DESC LIMIT -1 OFFSET ?2)",
-            params![id, i64::try_from(limit)?],
-        )?;
-        tx.commit()?;
-        Ok((id, removed))
-    }
-
     pub fn summaries(&self, limit: usize) -> Result<Vec<Summary>> {
         let mut st = self.db.prepare(
             "SELECT id, pinned, kind, text, width, height FROM items
@@ -431,8 +416,19 @@ impl Store {
     }
 
     /// Мягко очистить историю. Возвращает (пакет, сколько удалено).
-    pub fn clear(&self) -> Result<(Option<i64>, usize)> {
+    pub fn clear(&self, request: Option<u64>) -> Result<(Option<i64>, usize)> {
         let tx = self.db.unchecked_transaction()?;
+        // Маркер и удаление переживают разрыв соединения и перезапуск вместе.
+        if let Some(id) = request {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS completed_clear(id INTEGER PRIMARY KEY)")?;
+            if tx.execute("INSERT OR IGNORE INTO completed_clear VALUES (?1)", [id as i64])? == 0 {
+                return Ok((None,0));
+            }
+        }
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM items WHERE deleted=0 AND pinned=0)", [], |r|r.get::<_,bool>(0))? {
+            tx.commit()?;
+            return Ok((None,0));
+        }
         self.purge_deleted()?;
         let batch = now();
         let n = self.db.execute(
@@ -512,7 +508,7 @@ fn batches_roll_back_on_second_row() -> Result<()> {
     db.execute_batch(fail)?;
     assert!(store.delete(&[1, 2]).is_err());
     assert_eq!(snapshot()?, before);
-    assert!(store.clear().is_err());
+    assert!(store.clear(None).is_err());
     assert_eq!(snapshot()?, before);
     assert!(store.set_pinned(&[1, 2], true).is_err());
     assert_eq!(snapshot()?, before);
@@ -529,7 +525,7 @@ fn batches_roll_back_on_second_row() -> Result<()> {
     assert_eq!(snapshot()?, before);
     assert_eq!(store.delete(&[])?, None);
     store.set_pinned(&[1, 2], true)?;
-    assert_eq!(store.clear()?, (None, 0));
+    assert_eq!(store.clear(None)?, (None, 0));
     assert_eq!(store.undo(batch)?, 1);
     store.set_pinned(&[1, 2], false)?;
     let batch = store.delete(&[1, 2])?.unwrap();
@@ -552,7 +548,7 @@ fn pinned_items_require_unpinning_before_delete() -> Result<()> {
     let id = store.add(NewItem::Text { text: "важное".into(), html: None }, "")?;
     store.set_pinned(&[id], true)?;
     assert!(store.delete(&[id]).is_err());
-    assert_eq!(store.clear()?, (None, 0));
+    assert_eq!(store.clear(None)?, (None, 0));
     store.clear_permanently()?;
     assert_eq!(store.list(false)?[0].id, id);
     store.set_pinned(&[id], false)?;
@@ -568,7 +564,7 @@ fn ids_survive_purge_and_reopen() -> Result<()> {
     let first = {
         let s = Store::open_at(path.clone())?;
         let first = s.add(text("old"), "")?;
-        s.clear()?;
+        s.clear(None)?;
         s.purge_deleted()?;
         first
     };
@@ -656,7 +652,7 @@ fn summaries_limit_and_order() -> Result<()> {
 #[test]
 fn history_limit_is_atomic() -> Result<()> {
     let s = Store::open_at(":memory:".into())?;
-    let add = |text: &str| s.add_limited(NewItem::Text { text: text.into(), html: None }, "test", 2);
+    let add = |text: &str| s.add_limited(NewItem::Text { text: text.into(), html: None }, "test", 2, 0);
     let pin = add("pin")?.0;
     s.set_pinned(&[pin], true)?;
     let a = add("a")?.0;

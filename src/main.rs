@@ -4,6 +4,7 @@
 //! `copyboard` (без аргументов) показывает или прячет окно, при необходимости запуская демон.
 
 mod clip;
+mod commands;
 mod file_content;
 mod config;
 mod fmt;
