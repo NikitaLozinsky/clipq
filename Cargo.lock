@@ -223,6 +223,7 @@ dependencies = [
  "dirs",
  "gtk4",
  "image",
+ "libc",
  "pulldown-cmark",
  "regex",
  "rusqlite",

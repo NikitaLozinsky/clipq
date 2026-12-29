@@ -175,7 +175,7 @@ window.copyboard row.card.checked:selected {{ border-color: {accent}; }}
 
 /* тип записи: полоска слева, значок у первой строки / в подписи, или плитка */
 window.copyboard row.card .stripe {{
-  min-width: {stripe_w}px; border-radius: 99px; margin: 2px 0 2px -4px;
+  min-width: {stripe_w}px; border-radius: 99px; margin: 2px 0 2px -{stripe_offset}px;
   transition: background-color 140ms, box-shadow 140ms;
 }}
 window.copyboard row.card.k-text .stripe {{ background-color: {k_text_stripe}; }}
@@ -298,6 +298,7 @@ tooltip label {{ color: {text}; }}
         k_image_soft = rgba(&c.kind_image_color, 0.14),
         k_files_soft = rgba(&c.kind_files_color, 0.14),
         stripe_w = c.stripe_width.clamp(1, 12),
+        stripe_offset = c.stripe_width.clamp(1, 4),
         kind_sz = c.kind_icon_size.clamp(8, 48),
         chip_sz = c.kind_icon_size.clamp(8, 48) + 16,
         btn_sz = c.button_icon_size.clamp(10, 40),

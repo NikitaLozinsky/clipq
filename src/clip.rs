@@ -8,7 +8,7 @@ use gtk4::{gdk, gio, glib};
 pub enum Captured {
     Text { text: String, html: Option<String> },
     Image { png: Vec<u8> },
-    Files { uris: Vec<String> },
+    Files { uris: Vec<String>, copy: bool },
 }
 
 /// Менеджеры паролей помечают секреты этим форматом — такие копии не храним.
@@ -91,21 +91,22 @@ pub async fn read(cb: &gdk::Clipboard, want_images: bool, max_png: usize) -> Res
         return Ok(None);
     }
 
-    // Файлы из файлового менеджера
-    if mimes.iter().any(|m| m == "text/uri-list")
-        && let Ok(b) = read_bytes(cb, "text/uri-list", MAX_TEXT).await
-    {
-        let uris = parse_uris(&decode(&b));
-        if !uris.is_empty() {
-            return Ok(Some(Captured::Files { uris }));
-        }
-    }
-    if mimes.iter().any(|m| m == "x-special/gnome-copied-files")
-        && let Ok(b) = read_bytes(cb, "x-special/gnome-copied-files", MAX_TEXT).await
-    {
-        let uris = parse_uris(&decode(&b));
-        if !uris.is_empty() {
-            return Ok(Some(Captured::Files { uris }));
+    // Сначала проверяем действие Thunar, чтобы не заменить вырезание копированием.
+    let gnome = "x-special/gnome-copied-files";
+    for mime in [gnome, "text/uri-list"] {
+        if mimes.iter().any(|m| m == mime)
+            && let Ok(b) = read_bytes(cb, mime, MAX_TEXT).await
+        {
+            let data = decode(&b);
+            let uris = parse_uris(&data);
+            if !uris.is_empty() {
+                let copy = if mime == gnome {
+                    data.lines().next() == Some("copy")
+                } else {
+                    !mimes.iter().any(|m| m == gnome || m == "application/x-kde-cutselection")
+                };
+                return Ok(Some(Captured::Files { uris, copy }));
+            }
         }
     }
 
@@ -213,12 +214,13 @@ pub enum Transfer {
 pub fn transfer(
     items: &[crate::store::Item],
     separator: &str,
+    text_paths: bool,
     quote_paths: bool,
     mut image_path: impl FnMut(i64) -> Result<String>,
 ) -> Result<Transfer> {
     use crate::store::{Kind, path_to_uri, uri_to_path};
     let mixed = items.iter().any(|it| it.kind == Kind::Text);
-    let files = !mixed && !quote_paths;
+    let files = !mixed && !text_paths && !quote_paths;
     let mut parts = Vec::new();
     for it in items {
         match it.kind {
@@ -243,7 +245,7 @@ pub fn transfer(
     if files {
         Ok(Transfer::Files(parts))
     } else {
-        Ok(Transfer::Text(parts.join(if mixed { separator } else { " " })))
+        Ok(Transfer::Text(parts.join(if mixed { separator } else if quote_paths { " " } else { "\n" })))
     }
 }
 
@@ -253,19 +255,21 @@ fn transfer_preserves_images_and_order() -> Result<()> {
     let image = Item {
         id: 1, kind: Kind::Image, text: String::new(), html: None, uris: vec![],
         thumb: None, width: 1, height: 1, size: 0, source: String::new(), created: 0,
-        pinned: false, search_key: String::new(),
+        pinned: false,
     };
     let second = Item { id: 2, ..image.clone() };
     let path = |id| Ok(format!("/test {id}.png"));
     let images = [image.clone(), second];
-    let Transfer::Files(files) = transfer(&images, "\n", false, path)? else { panic!() };
+    let Transfer::Files(files) = transfer(&images, "\n", false, false, path)? else { panic!() };
     assert_eq!(files, ["file:///test%201.png", "file:///test%202.png"]);
-    let Transfer::Text(paths) = transfer(&images, "\n", true, path)? else { panic!() };
+    let Transfer::Text(plain) = transfer(&images, "\n", true, false, path)? else { panic!() };
+    assert_eq!(plain, "/test 1.png\n/test 2.png");
+    let Transfer::Text(paths) = transfer(&images, "\n", true, true, path)? else { panic!() };
     assert_eq!(paths, "'/test 1.png' '/test 2.png'");
     let text = Item { kind: Kind::Text, text: "Ошибка".into(), ..image.clone() };
-    let Transfer::Text(msg) = transfer(&[text, image], "\n", false, path)? else { panic!() };
+    let Transfer::Text(msg) = transfer(&[text, image], "\n", false, false, path)? else { panic!() };
     assert_eq!(msg, "Ошибка\n/test 1.png");
-    assert!(transfer(&images, "\n", false, |id| {
+    assert!(transfer(&images, "\n", false, false, |id| {
         if id == 2 { anyhow::bail!("Нет снимка") }
         path(id)
     }).is_err());
@@ -289,5 +293,5 @@ fn bounded_capture() {
     let mut png = std::io::Cursor::new(Vec::new());
     image::GrayImage::new(MAX_SIDE + 1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
     assert!(thumbnail(png.get_ref(), 80).is_err());
-    assert!(crate::ocr::recognize(png.get_ref(), "eng").is_err());
+    assert!(crate::ocr::recognize(png.get_ref(), "eng", &Default::default()).is_err());
 }

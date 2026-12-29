@@ -4,6 +4,7 @@
 //! `copyboard` (без аргументов) показывает или прячет окно, при необходимости запуская демон.
 
 mod clip;
+mod file_content;
 mod config;
 mod fmt;
 mod ipc;
@@ -96,50 +97,29 @@ fn main() -> glib::ExitCode {
                     return glib::ExitCode::FAILURE;
                 }
             };
-            for it in store.list(true).unwrap_or_default().into_iter().take(n) {
+            let items = match store.summaries(n) {
+                Ok(items) => items,
+                Err(e) => {
+                    eprintln!("copyboard: {e}");
+                    return glib::ExitCode::FAILURE;
+                }
+            };
+            for it in items {
                 let pin = if it.pinned { "★" } else { " " };
-                let body = match it.kind {
-                    store::Kind::Image => format!("[картинка {}×{}]", it.width, it.height),
-                    _ => fmt::one_line(&it.text).chars().take(100).collect(),
-                };
-                println!("{pin} {:>5}  {body}", it.id);
+                println!("{pin} {:>5}  {}", it.id, it.preview);
             }
             glib::ExitCode::SUCCESS
         }
-        Cmd::Clear => {
-            if ipc::send("clear").is_err()
-                && let Err(e) = store::Store::open().and_then(|s| s.clear_permanently())
-            {
-                eprintln!("copyboard: {e}");
-                return glib::ExitCode::FAILURE;
-            }
-            glib::ExitCode::SUCCESS
-        }
-        Cmd::Quit => {
-            let _ = ipc::send("quit");
-            glib::ExitCode::SUCCESS
-        }
-        Cmd::Ocr { id } => {
-            if ipc::send(&format!("ocr {id}")).is_err() {
-                eprintln!("copyboard: демон не запущен");
-                return glib::ExitCode::FAILURE;
-            }
-            glib::ExitCode::SUCCESS
-        }
-        Cmd::Hide => {
-            let _ = ipc::send("hide");
-            glib::ExitCode::SUCCESS
-        }
+        Cmd::Clear => execute("clear"),
+        Cmd::Quit => execute("quit"),
+        Cmd::Hide => execute("hide"),
+        Cmd::Ocr { id } => execute(&format!("ocr {id}")),
         Cmd::Copy { id, format } => {
             if fmt::PasteFmt::from_id(&format).is_none() {
                 eprintln!("copyboard: неизвестный формат {format}");
                 return glib::ExitCode::FAILURE;
             }
-            if ipc::send(&format!("copy {id} {format}")).is_err() {
-                eprintln!("copyboard: демон не запущен");
-                return glib::ExitCode::FAILURE;
-            }
-            glib::ExitCode::SUCCESS
+            execute(&format!("copy {id} {format}"))
         }
         Cmd::Daemon { then } => {
             if ipc::send("ping").is_ok() {
@@ -160,6 +140,16 @@ fn main() -> glib::ExitCode {
             }
             let first = if name == "toggle" { "show" } else { name };
             run_daemon(Some(first.to_string()))
+        }
+    }
+}
+
+fn execute(cmd: &str) -> glib::ExitCode {
+    match ipc::execute(cmd) {
+        Ok(()) => glib::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("copyboard: {e}");
+            glib::ExitCode::FAILURE
         }
     }
 }
@@ -188,6 +178,8 @@ fn run_daemon(then: Option<String>) -> glib::ExitCode {
         .build();
     let rx = std::cell::RefCell::new(Some(rx));
     let then = std::cell::RefCell::new(then);
+    let ready = std::rc::Rc::new(std::cell::Cell::new(false));
+    let started = ready.clone();
     app.connect_activate(move |app| {
         let Some(rx) = rx.borrow_mut().take() else { return };
         // демон живёт и без окон
@@ -200,16 +192,17 @@ fn run_daemon(then: Option<String>) -> glib::ExitCode {
                 return;
             }
         };
+        started.set(true);
         if let Some(cmd) = then.borrow_mut().take() {
-            ui.command(&cmd);
+            ui.command(&cmd, None);
         }
         glib::spawn_future_local(async move {
             while let Ok(cmd) = rx.recv().await {
-                ui.command(&cmd);
+                ui.command(&cmd.line, cmd.reply);
             }
         });
     });
     let code = app.run_with_args::<&str>(&[]);
     let _ = std::fs::remove_file(ipc::socket_path());
-    code
+    if ready.get() { code } else { glib::ExitCode::FAILURE }
 }
