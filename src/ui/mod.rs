@@ -4,11 +4,12 @@ mod pause;
 mod settings;
 mod style;
 
+use crate::commands::{self, Payload, Undo, save_png};
 use crate::ocr::Job;
 use std::sync::Arc;
 use crate::clip::{self, Captured};
 use crate::config::{ColumnLayout, Config, ConfigError, IconPos, KindStyle, Position};
-use crate::file_content::{self, Content};
+use crate::file_content::{self, Content, Mode};
 use crate::fmt::{self, EditOp, PasteFmt, PasteKeys};
 use crate::store::{self, Item, Kind, NewItem, Store};
 use crate::x11::{self, X};
@@ -36,12 +37,6 @@ const FILTERS: [(Filter, &str, &str); 5] = [
     (Filter::Files, "Файлы", "Только файлы"),
     (Filter::Pinned, "★", "Закреплённые"),
 ];
-
-/// Что можно отменить из всплывающей подсказки.
-enum Undo {
-    Delete(i64),
-    Edit(Vec<(i64, String, Option<String>)>),
-}
 
 pub struct Ui {
     app: gtk4::Application,
@@ -221,12 +216,6 @@ fn parse_target(p: Option<&glib::Variant>) -> String {
     p.and_then(|v| v.get::<String>()).unwrap_or_default()
 }
 
-fn file_actions(it: &Item) -> &'static [(&'static str, &'static str, &'static str)] {
-    let Some(path) = file_content::local_path(&it.uris) else { return &[] };
-    let actions = file_content::actions(&path);
-    if !actions.is_empty() && std::path::Path::new(&path).is_dir() { &[] } else { actions }
-}
-
 impl Ui {
     pub fn new(app: &gtk4::Application) -> Result<Rc<Ui>> {
         let loaded = Config::load();
@@ -384,6 +373,7 @@ impl Ui {
             sel_top.append(w);
         }
         let sel_bottom = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        if cfg.width < 440 { sel_bottom.set_orientation(gtk4::Orientation::Vertical); }
         for w in [sel_paste.upcast_ref::<gtk4::Widget>(), sel_merge.upcast_ref(), sel_edit.upcast_ref()] {
             sel_bottom.append(w);
         }
@@ -472,6 +462,8 @@ impl Ui {
         }
 
         let stack = gtk4::Stack::new();
+        // Минимальная ширина скрытого редактора иначе вытесняет меню карточки за край.
+        stack.set_hhomogeneous(false);
         stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
         stack.set_transition_duration(120);
         stack.add_named(&list_page, Some("list"));
@@ -724,7 +716,7 @@ impl Ui {
                 self.hide();
                 Ok(())
             }
-            "clear" => self.try_clear().map_err(|_| "не удалось очистить историю"),
+            "clear" => self.try_clear(reply.as_ref().and_then(crate::ipc::Reply::request_id)).map_err(|_| "не удалось очистить историю"),
             "quit" => {
                 self.app.quit();
                 Ok(())
@@ -739,14 +731,8 @@ impl Ui {
     }
 
     fn cli_copy(self: &Rc<Self>, args: &str) -> Result<(), &'static str> {
-        let (id, format) = args.split_once(' ').ok_or("нужны ID и формат")?;
-        let id = id.parse().map_err(|_| "неверный ID")?;
-        let f = PasteFmt::from_id(format).ok_or("неизвестный формат")?;
-        let item = self.store.get(id).map_err(|_| "ошибка чтения истории")?.ok_or("запись недоступна")?;
-        if (f != PasteFmt::Plain || item.kind == Kind::Image)
-            && !PasteFmt::for_kind(item.kind, item.html.is_some()).contains(&f) {
-            return Err("формат не подходит для этой записи");
-        }
+        let (item, f) = commands::copy_request(&self.store, args)?;
+        let id = item.id;
         self.copy_item(&item, f, false).ok_or("не удалось скопировать запись")?;
         self.finish_item(id, PasteKeys::CopyOnly);
         Ok(())
@@ -771,7 +757,7 @@ impl Ui {
         self.flush_config();
         self.stop_ocr();
         use std::os::unix::process::CommandExt;
-        let _ = std::fs::remove_file(crate::ipc::socket_path());
+        // При успешном exec слушатель закроется по CLOEXEC. При ошибке сокет останется рабочим.
         let err = std::process::Command::new(&target).args(["daemon", "--then", then]).exec();
         eprintln!("copyboard: не удалось перезапуститься: {err}");
         false
@@ -1068,7 +1054,7 @@ impl Ui {
                 let (id, f) = t.split_once('|').unwrap_or(("", ""));
                 let Ok(id) = id.parse() else { return };
                 if let Some(action) = f.strip_prefix("file-") {
-                    ui.paste_content(id, action.to_owned());
+                    ui.paste_content(id, action);
                 } else if let Some(f) = PasteFmt::from_id(f) {
                     ui.paste_item(id, f, true);
                 }
@@ -1308,18 +1294,16 @@ impl Ui {
 
     fn refresh(self: &Rc<Self>) {
         let keep = self.selected_id();
-        let items = match self.store.list(self.cfg.borrow().pinned_on_top) {
+        let (items, ids) = match commands::refresh(
+            &self.store, self.cfg.borrow().pinned_on_top, &mut self.checked.borrow_mut(),
+        ) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("copyboard: {e}");
                 return;
             }
         };
-        {
-            let ids: BTreeSet<i64> = items.iter().map(|i| i.id).collect();
-            self.textures.borrow_mut().retain(|id, _| ids.contains(id));
-            self.checked.borrow_mut().retain(|id| ids.contains(id));
-        }
+        self.textures.borrow_mut().retain(|id, _| ids.contains(id));
         *self.items.borrow_mut() = items;
         self.list.remove_all();
         self.chips.borrow_mut().clear();
@@ -1508,15 +1492,15 @@ impl Ui {
                     button.set_action_target_value(Some(&format!("{id}|{action}").to_variant()));
                     actions.append(&button);
                 };
-                let formats = file_actions(it);
+                let formats = file_content::available(&it.uris);
                 if formats.is_empty() || cfg.width >= 540 {
                     add(if n == 1 { "Путь" } else { "Пути" }, "Пути текстом (Shift+Enter)", "paths");
                 }
                 if formats.is_empty() {
                     add(if n == 1 { "Имя" } else { "Имена" }, "Только имена файлов", "names");
                 }
-                for &(action, title, hint) in formats.iter().take(2) {
-                    add(title, hint, &format!("file-{action}"));
+                for a in formats.iter().filter(|a| a.quick) {
+                    add(a.title, a.hint, &format!("file-{}", a.mode.id()));
                 }
                 content.append(&actions);
                 let dir = it
@@ -1715,11 +1699,11 @@ impl Ui {
             );
             paste.append_item(&mi);
         }
-        for &(action, _, hint) in file_actions(it) {
-            let mi = gio::MenuItem::new(Some(hint), None);
+        for a in file_content::available(&it.uris) {
+            let mi = gio::MenuItem::new(Some(a.hint), None);
             mi.set_action_and_target_value(
                 Some("win.paste-as"),
-                Some(&format!("{}|file-{action}", it.id).to_variant()),
+                Some(&format!("{}|file-{}", it.id, a.mode.id()).to_variant()),
             );
             paste.append_item(&mi);
         }
@@ -2252,8 +2236,8 @@ impl Ui {
                 }
             };
             if !local && generation == ui.capture_gen.get() && !ui.capture_blocked() {
-                if ui.add_history(new, &source).is_err() {
-                    return ui.history_error("Не удалось сохранить запись в истории");
+                if let Err(err) = ui.add_history(new, &source) {
+                    return ui.history_error(&format!("Запись не сохранена. {err}"));
                 }
                 if ui.win.is_visible() {
                     ui.refresh();
@@ -2263,7 +2247,8 @@ impl Ui {
     }
 
     fn add_history(&self, item: NewItem, source: &str) -> Result<i64> {
-        let (id, _) = self.store.add_limited(item, source, self.cfg.borrow().max_items)?;
+        let cfg = self.cfg.borrow();
+        let (id, _) = self.store.add_limited(item, source, cfg.max_items, i64::from(cfg.history_mib) << 20)?;
         self.dirty.set(true);
         Ok(id)
     }
@@ -2281,8 +2266,12 @@ impl Ui {
         display.clipboard().set_content(Some(provider)).is_ok()
     }
 
-    fn paste_content(self: &Rc<Self>, id: i64, action: String) {
+    fn paste_content(self: &Rc<Self>, id: i64, key: &str) {
         let Some(it) = self.item(id) else { return };
+        let Some(action) = file_content::available(&it.uris).iter()
+            .find(|a| a.mode.id() == key).map(|a| a.mode) else {
+            return self.notify("Действие недоступно для этого файла");
+        };
         let Some(path) = file_content::local_path(&it.uris) else { return };
         let cfg = self.cfg.borrow();
         let limit = (cfg.max_image_mb.clamp(1.0, 500.0) * 1024.0 * 1024.0) as usize;
@@ -2290,7 +2279,7 @@ impl Ui {
         drop(cfg);
         let target = self.prev_window.get();
         let generation = self.capture_gen.get();
-        let job = if action == "ocr" {
+        let job = if action == Mode::Ocr {
             match self.start_ocr(true) {
                 Ok(job) => Some(job),
                 Err(reason) => return self.notify(reason),
@@ -2305,7 +2294,7 @@ impl Ui {
         glib::spawn_future_local(async move {
             let worker = job.clone();
             let result = gio::spawn_blocking(move || {
-                file_content::read(&path, &action, limit, &langs, worker.as_deref())
+                file_content::read(&path, action, limit, &langs, worker.as_deref())
             }).await;
             if let Some(job) = job {
                 ui.ocr.take();
@@ -2371,58 +2360,18 @@ impl Ui {
     /// Положить запись в буфер, окно не трогать. `paste` — сейчас будет вставка в прежнее окно.
     fn copy_item(self: &Rc<Self>, it: &Item, f: PasteFmt, paste: bool) -> Option<PasteKeys> {
         let plan = fmt::paste_plan(it.kind, f, paste, &self.prev_class.borrow(), &self.cfg.borrow())?;
-        let f = plan.format;
-        let provider = match it.kind {
-            Kind::Files if plan.quote_paths => {
-                Some(clip::provider_text(&fmt::file_paths(&it.uris, true), None))
+        let provider = match commands::prepare(&self.store, it, &plan) {
+            Ok(Payload::Text(out)) => clip::provider_text(&out.text, out.html.as_deref()),
+            Ok(Payload::Files(uris)) => clip::provider_files(&uris),
+            Ok(Payload::Image(png)) if plan.raw_png => gdk::ContentProvider::for_bytes(
+                "image/png", &glib::Bytes::from_owned(png),
+            ),
+            Ok(Payload::Image(png)) => clip::provider_image(png).ok()?,
+            Err(e) => {
+                self.notify(&format!("Не удалось подготовить вставку: {e}"));
+                return None;
             }
-            Kind::Text => {
-                let out = fmt::text_for_paste(&it.text, it.html.as_deref(), f);
-                Some(clip::provider_text(&out.text, out.html.as_deref()))
-            }
-            Kind::Files => match f {
-                PasteFmt::Paths | PasteFmt::Plain => Some(clip::provider_text(&it.text, None)),
-                PasteFmt::Names => {
-                    let names: Vec<String> = it
-                        .text
-                        .lines()
-                        .map(|p| {
-                            std::path::Path::new(p)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or(p.to_string())
-                        })
-                        .collect();
-                    Some(clip::provider_text(&names.join("\n"), None))
-                }
-                _ => Some(clip::provider_files(&it.uris)),
-            },
-            Kind::Image => match self.store.image(it.id) {
-                Ok(Some(png)) => match f {
-                    PasteFmt::ImageFile | PasteFmt::ImagePath | PasteFmt::ImageLink => match save_png(&png) {
-                        Ok(path) if f == PasteFmt::ImageLink => {
-                            let link = format!("[Скриншот]({})", store::path_to_uri(&path));
-                            Some(clip::provider_text(&link, None))
-                        }
-                        Ok(path) if f == PasteFmt::ImagePath => {
-                            let text = if plan.quote_paths { fmt::shell_quote(&path) } else { path };
-                            Some(clip::provider_text(&text, None))
-                        }
-                        Ok(path) => Some(clip::provider_files(&[store::path_to_uri(&path)])),
-                        Err(e) => {
-                            self.toast(&format!("Не удалось сохранить: {e}"), None);
-                            None
-                        }
-                    },
-                    _ if plan.raw_png => Some(gdk::ContentProvider::for_bytes(
-                        "image/png", &glib::Bytes::from_owned(png),
-                    )),
-                    _ => clip::provider_image(png).ok(),
-                },
-                _ => None,
-            },
         };
-        let provider = provider?;
         if !self.set_clipboard(&provider) {
             self.toast("Не удалось занять буфер обмена", None);
             return None;
@@ -2696,12 +2645,12 @@ impl Ui {
     }
 
     fn clear(self: &Rc<Self>) {
-        if let Err(e) = self.try_clear() {
+        if let Err(e) = self.try_clear(None) {
             self.notify(&format!("Ошибка: {e}"));
         }
     }
 
-    fn try_clear(self: &Rc<Self>) -> Result<()> {
+    fn try_clear(self: &Rc<Self>, request: Option<u64>) -> Result<()> {
         let leaving: Vec<gtk4::ListBoxRow> = {
             let items = self.items.borrow();
             self.visible_rows()
@@ -2709,18 +2658,18 @@ impl Ui {
                 .filter(|r| items.get(r.index() as usize).is_some_and(|i| !i.pinned))
                 .collect()
         };
-        match self.store.clear()? {
-            (Some(batch), n) => {
-                self.checked.borrow_mut().clear();
+        let result = commands::clear(&self.store, &mut self.checked.borrow_mut(), request)?;
+        match result {
+            Some((undo, n)) => {
                 let ui = self.clone();
                 self.animate_out(leaving, move || ui.refresh());
                 let n = n as i64;
                 self.toast(
                     &format!("Очищено: {n} {}", fmt::plural(n, "запись", "записи", "записей")),
-                    Some(Undo::Delete(batch)),
+                    Some(undo),
                 );
             }
-            (None, _) => self.notify("Удалять нечего"),
+            None => self.notify("Удалять нечего"),
         }
         Ok(())
     }
@@ -2780,11 +2729,7 @@ impl Ui {
 
     fn do_undo(self: &Rc<Self>) {
         let Some(u) = self.undo.borrow_mut().take() else { return };
-        let result = match &u {
-            Undo::Delete(batch) => self.store.undo(*batch),
-            Undo::Edit(old) => self.store.edit_texts(old).map(|_| old.len()),
-        };
-        match result {
+        match u.apply(&self.store) {
             Ok(n) => {
                 self.refresh();
                 self.toast(&format!("Отменено: {n}"), None);
@@ -3099,7 +3044,7 @@ fn export_preserves_destination_on_failure() -> Result<()> {
     let png = buf.into_inner();
     let (id, _) = store.add_limited(NewItem::Image {
         png: png.clone(), thumb: png.clone(), width: 2, height: 2,
-    }, "", 10)?;
+    }, "", 10, 0)?;
     let item = store.list(false)?.remove(0);
     let dir = std::env::temp_dir().join(format!("export-{}-{}", std::process::id(), store::now()));
     fs::create_dir(&dir)?;
@@ -3124,72 +3069,6 @@ fn export_preserves_destination_on_failure() -> Result<()> {
     Ok(())
 }
 
-fn save_png(png: &[u8]) -> Result<String> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Нет домашнего каталога"))?;
-    let path = screenshot(&home.join("Screenshots"), png)?;
-    path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("Путь не в UTF-8"))
-}
-
-fn screenshot(dir: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf> {
-    use std::fs;
-    use std::io::{ErrorKind, Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
-
-    fs::create_dir_all(dir)?;
-    // Flameshot уже сохранил снимок. Сравниваем содержимое, а не время создания.
-    let mut buffer = [0; 65536];
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-            && entry.metadata().is_ok_and(|m| m.is_file() && m.len() == png.len() as u64)
-            && let Ok(mut file) = fs::File::open(&path)
-            && png.chunks(buffer.len()).all(|chunk| {
-                let buf = &mut buffer[..chunk.len()];
-                file.read_exact(buf).is_ok() && buf == chunk
-            })
-        {
-            return Ok(path);
-        }
-    }
-    let now = store::now();
-    for n in 0..100 {
-        let path = dir.join(format!("copyboard-{}.png", now + n));
-        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(png) {
-                    let _ = fs::remove_file(path);
-                    return Err(e.into());
-                }
-                return Ok(path);
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    anyhow::bail!("Не удалось подобрать имя PNG")
-}
-
-#[test]
-fn screenshot_reuses_only_identical_files() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("copyboard-{}-{}", std::process::id(), store::now()));
-    std::fs::create_dir(&dir)?;
-    let original = dir.join("первый снимок.png");
-    std::fs::write(&original, b"abc")?;
-    assert_eq!(screenshot(&dir, b"abc")?, original);
-    let other = screenshot(&dir, b"xyz")?;
-    assert_ne!(original, other);
-    assert_eq!(screenshot(&dir, b"xyz")?, other);
-    assert_eq!(std::fs::read(original)?, b"abc");
-    let mut large = vec![0; 70_000];
-    let first = screenshot(&dir, &large)?;
-    large[69_999] = 1;
-    assert_ne!(screenshot(&dir, &large)?, first);
-    std::fs::remove_dir_all(dir)?;
-    Ok(())
-}
-
-/// Что сделать с распознанным текстом картинки.
 #[derive(Clone, Copy, PartialEq)]
 enum Ocr {
     /// Alt+V — вставить в прежнее окно

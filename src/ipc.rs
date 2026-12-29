@@ -63,13 +63,30 @@ pub struct Request {
     pub reply: Option<Reply>,
 }
 
-pub struct Reply(UnixStream, bool);
+pub struct Reply(UnixStream, bool, Option<u64>);
 
 impl Reply {
+    pub fn request_id(&self) -> Option<u64> {
+        self.2
+    }
+
     pub fn finish(mut self, result: Result<(), &'static str>) {
-        let sent = match result {
-            Ok(()) => writeln!(self.0, "{}", if self.1 { "done" } else { "ok" }),
-            Err(reason) => writeln!(self.0, "error {reason}"),
+        let sent = if let Some(id) = self.2 {
+            let status = match result {
+                Ok(()) => "done",
+                Err("запись недоступна") => "error unavailable",
+                Err("busy" | "Распознавание уже выполняется") => {
+                    "error busy"
+                }
+                Err("истекло время распознавания") => "error timeout",
+                Err(_) => "error failed",
+            };
+            writeln!(self.0, "v1 {id} {status}")
+        } else {
+            match result {
+                Ok(()) => writeln!(self.0, "{}", if self.1 { "done" } else { "ok" }),
+                Err(reason) => writeln!(self.0, "error {reason}"),
+            }
         };
         if sent.is_err() {
             eprintln!("copyboard: клиент отключился до получения результата");
@@ -77,17 +94,68 @@ impl Reply {
     }
 }
 
-fn receive(conn: UnixStream, tx: &async_channel::Sender<Request>) -> Result<()> {
-    conn.set_read_timeout(Some(Duration::from_secs(3)))?;
+fn receive(mut conn: UnixStream, tx: &async_channel::Sender<Request>) -> Result<()> {
     conn.set_write_timeout(Some(Duration::from_secs(1)))?;
-    let mut line = String::new();
-    BufReader::new(&conn).take(8192).read_line(&mut line)?;
-    let Some(line) = line.strip_suffix('\n') else {
-        return Ok(());
+    // Общий срок на всю строку, включая клиентов, присылающих по байту.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut buf = [0; 8192];
+    let mut used = 0;
+    let line = loop {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return Ok(());
+        };
+        conn.set_read_timeout(Some(left))?;
+        let n = conn.read(&mut buf[used..])?;
+        if n == 0 {
+            return Ok(());
+        }
+        if let Some(end) = buf[used..used + n].iter().position(|b| *b == b'\n') {
+            break std::str::from_utf8(&buf[..used + end])?;
+        }
+        used += n;
+        if used == buf.len() {
+            writeln!(conn, "v1 0 error too_large")?;
+            return Ok(());
+        }
     };
+    if line.starts_with('v') {
+        let mut parts = line.splitn(3, ' ');
+        let version = parts.next().unwrap();
+        let id = parts
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let command = parts.next().unwrap_or("");
+        let valid = match command.split(' ').collect::<Vec<_>>().as_slice() {
+            ["ping" | "clear" | "hide"] => true,
+            ["ocr", i] => i.parse::<i64>().is_ok(),
+            ["copy", i, f] => {
+                i.parse::<i64>().is_ok() && crate::fmt::PasteFmt::from_id(f).is_some()
+            }
+            _ => false,
+        };
+        if version != "v1" || id == 0 || !valid {
+            let code = if version != "v1" {
+                "version"
+            } else {
+                "invalid"
+            };
+            writeln!(conn, "v1 {id} error {code}")?;
+            return Ok(());
+        }
+        writeln!(conn, "v1 {id} accepted")?;
+        let request = Request {
+            line: command.into(),
+            reply: Some(Reply(conn, true, Some(id))),
+        };
+        if let Err(e) = tx.try_send(request) {
+            e.into_inner().reply.unwrap().finish(Err("busy"));
+        }
+        return Ok(());
+    }
     let verified = line.starts_with("result ");
     let line = line.strip_prefix("result ").unwrap_or(line).to_owned();
-    let reply = Reply(conn, verified);
+    let reply = Reply(conn, verified, None);
     // Старый клиент при тайм-ауте clear сам удаляет строки из БД.
     // Только для его старого протокола оставляем подтверждение постановки в очередь.
     if !verified
@@ -135,6 +203,38 @@ pub fn listen() -> Result<async_channel::Receiver<Request>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versioned_results_are_scoped_and_private() -> Result<()> {
+        let (tx, rx) = async_channel::bounded(2);
+        let request = |line: &str| -> Result<BufReader<UnixStream>> {
+            let (mut client, server) = UnixStream::pair()?;
+            client.set_read_timeout(Some(Duration::from_secs(1)))?;
+            client.write_all(line.as_bytes())?;
+            receive(server, &tx)?;
+            Ok(BufReader::new(client))
+        };
+        let response = |mut client: BufReader<UnixStream>| -> Result<String> {
+            let mut lines = String::new();
+            client.read_to_string(&mut lines)?;
+            Ok(lines)
+        };
+        assert_eq!(response(request("v2 7 clear\n")?)?, "v1 7 error version\n");
+        assert_eq!(response(request("v1 0 clear\n")?)?, "v1 0 error invalid\n");
+        assert_eq!(
+            response(request(&"x".repeat(8192))?)?,
+            "v1 0 error too_large\n"
+        );
+        assert!(rx.is_empty());
+        let ocr = request("v1 42 ocr 3\n")?;
+        let other = request("v1 43 ping\n")?;
+        let first = rx.recv_blocking()?.reply.unwrap();
+        rx.recv_blocking()?.reply.unwrap().finish(Ok(()));
+        assert_eq!(response(other)?, "v1 43 accepted\nv1 43 done\n");
+        first.finish(Err("private diagnostic"));
+        assert_eq!(response(ocr)?, "v1 42 accepted\nv1 42 error failed\n");
+        Ok(())
+    }
 
     #[test]
     fn confirmed_commands_require_complete_result() -> Result<()> {

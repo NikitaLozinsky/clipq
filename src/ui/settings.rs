@@ -179,6 +179,116 @@ fn list_from(s: &str) -> Vec<String> {
     s.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }
 
+fn history_limits(ui: &Rc<Ui>, body: &gtk4::Box) {
+    use crate::fmt::human_size;
+    use std::cell::RefCell;
+    body.append(&section("История на диске"));
+    let usage = gtk4::Label::new(None);
+    usage.set_xalign(0.0);
+    usage.set_wrap(true);
+    body.append(&usage);
+    let count = gtk4::SpinButton::with_range(10.0, 10000.0, 10.0);
+    let size = gtk4::SpinButton::with_range(0.0, 1048576.0, 1.0);
+    body.append(&row("Число записей", Some("Без закреплённых записей"), &count));
+    body.append(&row("Лимит, МиБ (0 — выключен)", Some("Включая закреплённые, без внешних файлов. SQLite использует свободные страницы повторно. Файл базы может не уменьшиться."), &size));
+    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let apply = gtk4::Button::with_label("Применить");
+    let cancel = gtk4::Button::with_label("Отмена");
+    buttons.append(&apply);
+    buttons.append(&cancel);
+    body.append(&buttons);
+
+    let draft = Rc::new(RefCell::new(None));
+    let update = {
+        let ui = Rc::downgrade(ui);
+        let count = count.downgrade();
+        let size = size.downgrade();
+        let apply = apply.downgrade();
+        let draft = draft.clone();
+        move || {
+            let (Some(ui), Some(count), Some(size), Some(apply)) =
+                (ui.upgrade(), count.upgrade(), size.upgrade(), apply.upgrade()) else {return};
+            let n = count.value_as_int() as usize;
+            let mib = size.value_as_int() as u32;
+            let bytes = i64::from(mib) << 20;
+            draft.borrow_mut().take();
+            apply.set_sensitive(false);
+            let Ok(plan) = ui.store.forecast(n, bytes, None) else {
+                usage.set_text("Не удалось рассчитать размер истории");
+                return;
+            };
+            let disk = |path| match std::fs::metadata(path) {
+                Ok(m) => human_size(m.len() as i64),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "0 Б".into(),
+                Err(_) => "нет данных".into(),
+            };
+            let path = crate::store::Store::path();
+            let mut wal = path.as_os_str().to_owned();
+            wal.push("-wal");
+            let share = 100.0 * plan.pinned as f64 / plan.total.max(1) as f64;
+            let mut text = format!("Данные {} · закреплено {} ({share:.0}%)\nБаза {} · WAL {}",
+                human_size(plan.total), human_size(plan.pinned), disk(path), disk(wal.into()));
+            if bytes > 0 && plan.pinned >= bytes {
+                text.push_str("\nЗакреплённые занимают весь лимит. Новые записи не поместятся.");
+            }
+            let remove = plan.victims.len();
+            if remove > 0 {
+                text.push_str(&format!("\nБудет удалено без отмены: {remove} · {}", human_size(plan.freed)));
+            }
+            usage.set_text(&text);
+            apply.set_label(if remove > 0 { "Применить и удалить" } else { "Применить" });
+            let cfg = ui.cfg.borrow();
+            apply.set_sensitive(remove > 0 || cfg.max_items != n || cfg.history_mib != mib);
+            *draft.borrow_mut() = Some((n, mib, plan));
+        }
+    };
+    for spin in [&count, &size] {
+        let update = update.clone();
+        spin.connect_value_changed(move |_| update());
+    }
+    let reset = {
+        let ui = Rc::downgrade(ui);
+        let update = update.clone();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            let cfg = ui.cfg.borrow();
+            count.set_value(cfg.max_items as f64);
+            size.set_value(cfg.history_mib as f64);
+            update();
+        }
+    };
+    let on_map = reset.clone();
+    buttons.connect_map(move |_| on_map());
+    cancel.connect_clicked(move |_| reset());
+    let ui = Rc::downgrade(ui);
+    apply.connect_clicked(move |_| {
+        let Some(ui) = ui.upgrade() else {return};
+        let Some((n, mib, plan)) = draft.take() else {return};
+        let mut cfg = ui.cfg.borrow().clone();
+        cfg.max_items = n;
+        cfg.history_mib = mib;
+        let mut saved = false;
+        let result = ui.store.apply_limits(n, i64::from(mib) << 20, &plan, || {
+            anyhow::ensure!(ui.config_error.get().is_none(), "Сначала восстановите настройки");
+            cfg.save().map_err(|_| anyhow::anyhow!("Не удалось сохранить настройки"))?;
+            saved = true;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                *ui.cfg.borrow_mut() = cfg;
+                ui.refresh();
+                ui.notify("Лимиты истории сохранены");
+            }
+            Err(e) => {
+                if saved { ui.save_config(); }
+                ui.notify(&e.to_string());
+            }
+        }
+        update();
+    });
+}
+
 pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
 
@@ -518,11 +628,7 @@ pub fn build(ui: &Rc<Ui>) -> gtk4::Widget {
         None,
         &switch(ui, |c| c.move_used_to_top, |c, v| c.move_used_to_top = v, Apply::Nothing),
     ));
-    body.append(&row(
-        "Размер истории",
-        Some("Закреплённые не считаются и не удаляются"),
-        &spin(ui, 10.0, 10000.0, 10.0, |c| c.max_items as f64, |c, v| c.max_items = v as usize, Apply::Nothing),
-    ));
+    history_limits(ui, &body);
     body.append(&row(
         "Запоминать картинки",
         None,
